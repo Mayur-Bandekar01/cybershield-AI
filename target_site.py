@@ -94,10 +94,12 @@ PAGE = """<!DOCTYPE html>
 <style>
   body {{ margin:0; font-family:Segoe UI, Arial, sans-serif; background:#0f172a; color:#e2e8f0;
          display:flex; min-height:100vh; align-items:center; justify-content:center; }}
-  .card {{ background:#1e293b; padding:36px 32px; border-radius:12px; width:320px; box-shadow:0 10px 30px #0006; }}
+  .card {{ background:#1e293b; padding:36px 32px; border-radius:12px; width:min(320px, calc(100vw - 96px));
+          box-shadow:0 10px 30px #0006; }}
   h1 {{ font-size:20px; margin:0 0 4px; }} p.sub {{ margin:0 0 22px; color:#94a3b8; font-size:13px; }}
   label {{ font-size:13px; color:#cbd5e1; }}
-  input {{ width:100%; box-sizing:border-box; padding:10px; margin:6px 0 14px; border-radius:6px;
+  /* 16px stops iPhone Safari zooming into the field on focus */
+  input {{ width:100%; box-sizing:border-box; padding:10px; margin:6px 0 14px; border-radius:6px; font-size:16px;
           border:1px solid #334155; background:#0f172a; color:#e2e8f0; }}
   button {{ width:100%; padding:11px; border:0; border-radius:6px; background:#3b82f6; color:white;
            font-weight:600; cursor:pointer; }}
@@ -107,8 +109,8 @@ PAGE = """<!DOCTYPE html>
 <body><div class="card">
   <h1>NimbusHost</h1><p class="sub">Hosting control panel - sign in</p>
   <form method="POST" action="/login">
-    <label for="u">Username</label><input id="u" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
-    <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+    <label for="u">Username</label><input id="u" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="256" required>
+    <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" maxlength="128" required>
     <button type="submit">Sign in</button>
   </form>
   <div class="msg" role="alert">{msg}</div>
@@ -121,11 +123,11 @@ SEARCH_PAGE = """<!DOCTYPE html>
 <style>
   body {{ margin:0; font-family:Segoe UI, Arial, sans-serif; background:#0f172a; color:#e2e8f0;
          display:flex; justify-content:center; }}
-  .card {{ background:#1e293b; padding:32px; border-radius:12px; width:min(640px, 90vw); margin:8vh 0;
+  .card {{ background:#1e293b; padding:32px; border-radius:12px; width:min(640px, calc(100vw - 96px)); margin:8vh 0;
           box-shadow:0 10px 30px #0006; }}
   h1 {{ font-size:20px; margin:0 0 4px; }} p.sub {{ margin:0 0 22px; color:#94a3b8; font-size:13px; }}
   label {{ font-size:13px; color:#cbd5e1; }} .row {{ display:flex; gap:8px; margin:6px 0 14px; }}
-  input {{ flex:1; padding:10px; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#e2e8f0; }}
+  input {{ flex:1; min-width:0; padding:10px; font-size:16px; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#e2e8f0; }}
   button {{ padding:10px 18px; border:0; border-radius:6px; background:#3b82f6; color:white; font-weight:600; cursor:pointer; }}
   table {{ width:100%; border-collapse:collapse; font-size:14px; }}
   th, td {{ text-align:left; padding:8px 6px; border-bottom:1px solid #334155; }} th {{ color:#94a3b8; font-weight:600; }}
@@ -158,7 +160,13 @@ PROTECTED_IPS = get_protected_ips()  # this PC's own addresses, gateways and DNS
 
 def is_blocked(ip: str) -> bool:
     # Only the owner's blocks from the Website Brute Force page count, never the SOC's automatic ones
-    return ip not in PROTECTED_IPS and db.is_web_blocked(ip)
+    if ip in PROTECTED_IPS:
+        return False
+    try:
+        return db.is_web_blocked(ip)
+    except Exception as exc:  # a locked/busy DB must not leave the visitor with no page at all
+        print(f"[WARN] block check failed for {ip}: {exc}")
+        return False
 
 
 def alert_if_brute_force(ip: str):
@@ -210,6 +218,7 @@ def report_db_error(ip: str, endpoint: str, field: str, value: str, exc: Excepti
 class LoginHandler(BaseHTTPRequestHandler):
     server_version = "nginx"
     sys_version = ""
+    timeout = 10  # a client that sends half a body can't hold a thread forever
 
     def client_ip(self) -> str:
         peer = self.client_address[0].split("%", 1)[0]  # IPv6 link-local peers carry a %scope suffix
@@ -295,6 +304,9 @@ class LoginHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         ip = self.client_ip()
         if self._refuse_if_blocked(ip):
+            return
+        if self.path.partition("?")[0] not in ("/", "/login"):
+            self._send(404, b"Not found")
             return
         try:
             length = int(self.headers.get("Content-Length", 0))

@@ -40,6 +40,9 @@ ATTACKS = {  # value -> expected minimum severity
     "admin'\x0cOR\x0c1=1--": "High",  # form feed as whitespace
     "x'; VACUUM INTO '/tmp/x.db' --": "Critical",
     "'='": "Medium", "'<>'": "Medium", "' HAVING 1=1 --": "Medium",
+    "admin’—": "High",  # iPhone Smart Punctuation turns admin'-- into admin’—
+    "’ or ‘1’=’1": "High", "admin’ – ": "High",  # en dash pasted from Word
+    "%27' OR 1 --": "High", "&#39;' OR 1 --": "High",  # a real quote next to an encoded one
 }
 BENIGN = [
     "admin", "O'Brien", "o'brien", "it's a select few", "Let's go; select a plan", "Meeting at 5; delete old files",
@@ -47,6 +50,8 @@ BENIGN = [
     "user@example.com", "John Smith-Jones", "C:\\Program Files", "100 GB SSD", "\"quoted name\"", "drop-shipping store",
     "WordPress Pro", "Q&A forum", "", "   ",
     "I can't decide between plan 1 or 2", "don't know, plan 3 or 4 maybe", "cheap; select (best plan)",
+    "O’Brien", "Plans — VPS", "Tom’s “best” plan — cheap", "can’t login — help",
+    "I can’t decide between plan 1 or 2 — help", "it’s 1 or 2—whichever", "2019–2020",
 ]
 RANK = {s: i for i, s in enumerate(sqli_detector.SEVERITY_ORDER)}
 
@@ -122,6 +127,13 @@ class TestWebsite(SiteTest):
         [alert] = self.db.get_sqli_alerts(["open"])
         self.assertEqual(alert["ip"], ATTACKER)
 
+    def test_post_to_other_paths_is_not_a_login(self):
+        code, _ = self.request("POST", "/search", body={"username": "admin'--", "password": "x"})
+        self.assertEqual(code, 404)
+        self.assertEqual(self.live_events(), [])
+        self.assertEqual(self.db.get_recent_login_attempts(), [])
+        self.assertEqual(self.request("POST", "/login?next=/", body={"username": "admin", "password": "admin@123"})[0], 200)
+
     def test_password_is_never_inspected_or_stored(self):
         self.login("bob", password="' OR 1=1 -- " + PASSWORD_MARKER)
         self.assertEqual(self.live_events(), [])
@@ -167,6 +179,8 @@ class TestWebsite(SiteTest):
         self.assertEqual(types.count("repeated_attempts"), 1)
         [alert] = self.db.get_sqli_alerts(["open"])
         self.assertEqual((alert["events"], alert["repeated"]), (4, 1))
+        # an injection attempt is still a wrong password, so brute-force detection also sees it (by design)
+        self.assertEqual(len(self.db.get_web_alerts(["open"])), 1)
 
     def test_repeated_episode_keeps_high_severity_and_clean_endpoints(self):
         self.login("'-'")  # Medium-only inputs, on two endpoints
@@ -238,6 +252,12 @@ class TestWebsite(SiteTest):
         self.db.sqli_block_ip(ATTACKER)
         self.db.set_sqli_alert_status(ATTACKER, "blocked", "unblocked")
         self.assertEqual(self.search("VPS")[0], 403)
+
+    def test_failed_block_check_still_answers(self):
+        with mock.patch.object(self.db, "is_web_blocked", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.request("GET", "/")[0], 200)
+            self.assertEqual(self.login("admin'--"), 401)
+        self.assertEqual(len(self.live_events()), 1)
 
     def test_database_error_is_logged_not_shown(self):
         saved = target_site.CATALOG_URI

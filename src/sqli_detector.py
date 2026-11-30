@@ -65,6 +65,11 @@ SQL_KEYWORDS = {"SELECT", "UNION", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE"
                 "SLEEP", "BENCHMARK"}
 
 _PCT = re.compile(r"%[0-9a-fA-F]{2}")
+# iPhone/Mac "Smart Punctuation" (and Word) rewrite typed quotes and "--"; some databases best-fit them back
+_SMART_PUNCT = str.maketrans({"‘": "'", "’": "'", "‚": "'", "‛": "'", "ʼ": "'",
+                              "“": '"', "”": '"', "„": '"'})
+# a dash is a comment only right after a quote (admin’—); elsewhere it is prose ("plan 1 or 2 — help")
+_QUOTE_DASH = re.compile(r"(['\"]\s*)[–—]")
 _EXEC_COMMENT = re.compile(r"/\*!\d*(.*?)\*/", re.S)
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 _WORD = re.compile(r"@{0,2}[^\W\d][\w$]*(?:\.[^\W\d][\w$]*)*")
@@ -149,6 +154,8 @@ def normalize(value: str) -> Tuple[str, List[str]]:
     if nfkc != text:
         text = nfkc
         evasion.append("lookalike Unicode characters (e.g. fullwidth quotes)")
+    # not counted as evasion: the keyboard did it, so a phone scores the same as a laptop
+    text = _QUOTE_DASH.sub(r"\1--", text.translate(_SMART_PUNCT))
     # Form feed / vertical tab are SQL whitespace: turn them into spaces so 'OR\x0c1=1' doesn't fuse into one word
     clean = "".join(ch if ch.isprintable() or ch in " \t\r\n" else " " if ch.isspace() else "" for ch in text)
     if clean != text:
@@ -456,6 +463,8 @@ def _inspect(value: str) -> Optional[Detection]:
                     top_rank, strongest_tokens = SEVERITY_ORDER.index(sev), toks
 
     collect(text, False)
+    if value[:MAX_ANALYZED_CHARS] != text:
+        collect(value[:MAX_ANALYZED_CHARS], False)  # "%27' OR 1 --" decodes to an escaped '' but the raw ' still breaks out
     if "/*" in text:
         collect(_BLOCK_COMMENT.sub("", text), True)  # UN/**/ION -> UNION, a filter-evasion trick
     if not best:

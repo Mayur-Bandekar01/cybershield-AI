@@ -49,8 +49,12 @@ enough on its own. Each value goes through four steps:
 
 1. **Normalize.** Up to 3 rounds of URL decoding and HTML-entity decoding, Unicode NFKC (fullwidth `＇` becomes
    `'`), form feed and vertical tab turned into spaces (they are SQL whitespace), removal of other control
-   characters, and unwrapping of MySQL `/*! ... */` comments. Any change counts as evasion. At most 4096
-   characters are analysed: the site's whole request-body limit, so padding cannot push a payload out of view.
+   characters, and unwrapping of MySQL `/*! ... */` comments. Each of these counts as evasion. Smart quotes are
+   also mapped back to `'` and `"`, and an em/en dash right after a quote is read as `--` (iPhone Smart
+   Punctuation types `admin'--` as `admin’—`). That is the keyboard, not evasion, and a dash elsewhere is prose
+   and left alone. The value as typed is scanned too: `%27' OR 1 --` decodes to an escaped `''`, but its real
+   `'` still breaks out. At most 4096 characters are analysed: the site's whole request-body limit, so padding
+   cannot push a payload out of view.
 2. **Tokenize** with a small SQL lexer: strings (with `''` escapes), numbers, words, operators, comments.
 3. **Analyse each place the value could land in a query:** bare (numeric context), inside `'...'`, and inside
    `"..."`. In a quoted context, only what comes after the attacker closes the string (the "breakout") is
@@ -127,7 +131,9 @@ open alerts, never block, and are not counted in the live per-IP statistics.
 * **Never automatic:** detection only logs and notifies (dashboard toast and banner, plus a Windows pop-up if
   `DESKTOP_ALERTS`).
 * **Separation from brute force:** SQL injection data lives in its own tables. `login_attempts` and
-  `web_alerts` are unchanged; the only shared piece is the read-only `is_web_blocked()` check.
+  `web_alerts` are unchanged; the only shared piece is the read-only `is_web_blocked()` check. An injection
+  attempt on the login form is still a wrong password, so it also counts toward the brute-force threshold:
+  three SQLi logins from one IP open both an SQLi alert and a brute-force alert.
 
 ## 6. Educational lab (`src/sqli_lab.py`)
 
@@ -182,9 +188,11 @@ python -m unittest discover -s tests -v
 python verify_all_10_outcomes.py
 ```
 
-The 32 regression tests cover: normal login and search; detection of 20 attack payloads (including encoded,
-comment-split, fullwidth and form-feed ones); 25 benign inputs with no false positive (including sentences
-like "I can't decide between plan 1 or 2"); detector speed and failure handling on hostile input;
+The 34 regression tests cover: normal login and search; POSTs to paths other than `/login` refused, not
+counted as logins; the page still answering when the block check's database read fails; detection of 25 attack
+payloads (including encoded, comment-split, fullwidth, smart-quote, mixed raw-and-encoded quote and form-feed
+ones); 32 benign inputs with no false positive (including sentences like "I can't decide
+between plan 1 or 2" and "O’Brien"); detector speed and failure handling on hostile input;
 parameterized search; event fields (IP, UTC time, endpoint, field, reason, severity, user agent, excerpt,
 fingerprint); per-IP identification, including scoped IPv6; repeated attempts, with severity kept High and
 clean endpoint lists; block, dismiss and unblock; manual block; protected IPs; database errors; clearing
@@ -206,6 +214,8 @@ are all fixed and covered by the tests above.
   still denies such functions.
 * **Only two inputs** are inspected because the site has no others. Any new database-backed field must call
   `report_sql_injection()` and use parameters.
+* **SQLi logins also count as wrong passwords** (see section 5), so one test run can open a brute-force alert
+  as well. Dismiss or block it on the Website Brute Force page.
 * **Refused requests are also logged as brute force.** A 403 to a blocked IP (from either page) is recorded in
   `login_attempts` as outcome `blocked`, which is the existing brute-force behaviour.
 * **Proxy headers.** `CF-Connecting-IP` / `X-Forwarded-For` are trusted only from `127.0.0.1` (the tunnel agent).
