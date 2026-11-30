@@ -342,17 +342,36 @@ def sqli_page():
         sqli_lab_panel()
 
 
+def _hide_banner(name: str, alert_ids: frozenset):
+    st.session_state[f"hidden_{name}"] = alert_ids
+
+
+def _alert_banner(name: str, text: str, alert_ids: frozenset, closable: bool):
+    """Red banner while alerts are open. With closable, an X hides it for this session until a new alert opens;
+    the alerts themselves (block/dismiss, logs) are untouched."""
+    if not alert_ids:
+        return
+    if not closable:
+        st.error(text)
+    elif not alert_ids <= st.session_state.get(f"hidden_{name}", frozenset()):
+        with st.container(horizontal=True, wrap=False, vertical_alignment="center"):
+            st.error(text)
+            st.button("✕", key=f"hide_{name}", help="Hide this notice. The alert stays open.",
+                      on_click=_hide_banner, args=(name, alert_ids))
+
+
 @st.fragment(run_every=3)
-def web_alert_notifier():
-    """Website notifications shown on every page (toast once per alert, banner while any is open)."""
+def web_alert_notifier(closable: bool = False):
+    """Website notifications shown on every page (toast once per alert, banner while any is open).
+    closable: the SOC Console's banners get an X; the two monitoring pages keep theirs."""
     open_alerts = db.get_web_alerts(["open"])
     seen = st.session_state.setdefault("seen_web_alerts", set())
     for a in open_alerts:
         if a["id"] not in seen:
             seen.add(a["id"])
             st.toast(f"Website brute-force alert: {a['ip']} entered {a['failures']} wrong passwords", icon="🚨")
-    if open_alerts:
-        st.error(f"{len(open_alerts)} website brute-force alert(s): block or dismiss them on the Website Brute Force page")
+    _alert_banner("web", f"{len(open_alerts)} website brute-force alert(s): block or dismiss them on the Website "
+                  "Brute Force page", frozenset(a["id"] for a in open_alerts), closable)
 
     sqli_open = db.get_sqli_alerts(["open"])
     seen_sqli = st.session_state.setdefault("seen_sqli_alerts", set())
@@ -361,8 +380,8 @@ def web_alert_notifier():
             seen_sqli.add((a["id"], a["repeated"]))
             what = "repeated SQL injection attempts" if a["repeated"] else "suspicious SQL input"
             st.toast(f"SQL injection alert: {what} from {a['ip']} ({a['max_severity']})", icon="💉")
-    if sqli_open:
-        st.error(f"{len(sqli_open)} SQL injection alert(s): block or dismiss them on the SQL Injection Monitoring page")
+    _alert_banner("sqli", f"{len(sqli_open)} SQL injection alert(s): block or dismiss them on the SQL Injection "
+                  "Monitoring page", frozenset(a["id"] for a in sqli_open), closable)
 
 
 def _soc_page():
@@ -376,7 +395,7 @@ page = st.navigation(
     [st.Page(_soc_page, title="SOC Console", icon="🛡️", url_path="soc", default=True), website_page, sqli_page_ref],
     position="top",
 )
-web_alert_notifier()
+web_alert_notifier(closable=page.url_path not in ("website-brute-force", "sql-injection"))
 page.run()
 if page.url_path in ("website-brute-force", "sql-injection"):
     st.stop()
