@@ -1,0 +1,10 @@
+@"
+.env
+__pycache__/
+*.py[cod]
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/blocked_ips.json
+reports/
+"@ | Set-Content -Path .gitignore -Encoding UTF8
