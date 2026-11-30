@@ -206,6 +206,17 @@ class TestXssDetector(unittest.TestCase):
         imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         self.assertFalse(imported & {"subprocess", "os", "webbrowser", "selenium", "playwright", "ctypes"})
 
+    def test_any_on_attribute_and_url_whitespace(self):
+        for value in ("<div onmousemove=alert(1)>x", "<marquee onstart=alert(1)>", "<body onresize=alert(1)>",
+                      "<a href='java\tscript:alert(1)'>x</a>", "<a href='java\nscript:alert(1)'>x</a>"):
+            self.check(value, "Critical")
+        for value in ("Turn the lights on=off", "<p online>x</p>", "Our onboarding guide", '"John" <john@example.com>'):
+            self.assertIsNone(xss_detector.inspect(value), value)
+
+    def test_fingerprint_has_one_colon(self):
+        for value in ("<svg><a xlink:href='javascript:alert(1)'>x</a></svg>", '<div style="x:expression(alert(1))">'):
+            self.assertEqual(xss_detector.inspect(value).fingerprint.count(":"), 1, value)
+
 
 if __name__ == "__main__":
     unittest.main()

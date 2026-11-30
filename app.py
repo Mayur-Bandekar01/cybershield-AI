@@ -22,10 +22,13 @@ from src.config import (
     TEST_CSV,
     WEB_BRUTE_FORCE_THRESHOLD,
     WEB_BRUTE_FORCE_WINDOW_SECONDS,
+    XSS_REPEAT_THRESHOLD,
+    XSS_REPEAT_WINDOW_SECONDS,
 )
-from src import sqli_lab
+from src import sqli_lab, xss_lab
 from src.database import SecurityDB
 from src.sqli_detector import EVENT_TYPES
+from src.xss_detector import EVENT_TYPES as XSS_EVENT_TYPES
 from src.ml_engine import CyberShieldML
 from src.report_generator import generate_markdown_report, generate_pdf_report
 from src.response_engine import IncidentResponseEngine
@@ -83,7 +86,7 @@ def website_console():
     open_alerts = db.get_web_alerts(["open"])
     blocked = db.get_web_alerts(["blocked"])
     blocked_set = {b["ip"] for b in blocked}
-    sqli_blocked = {b["ip"] for b in db.get_sqli_alerts(["blocked"])}  # the site refuses these too
+    blocks = _website_blocks()  # the site refuses IPs blocked on any page
     protected = responder.protected_ips
 
     per_ip = pd.DataFrame(db.get_login_stats_by_ip(), columns=[
@@ -104,7 +107,7 @@ def website_console():
             # st.text, not markdown: usernames and user agents are typed by the attacker
             info.text(
                 f"IP {a['ip']}  |  {a['failures']} wrong passwords so far "
-                f"({'blocked on the SQL Injection page' if a['ip'] in sqli_blocked else 'still allowed to try'})  |  "
+                f"({_blocked_elsewhere(a['ip'], blocks, 'brute force') or 'still allowed to try'})  |  "
                 f"alert at {_local(a['raised_at'])}, last try {_local(a['updated_at'])}\n"
                 f"Usernames tried: {a['usernames'] or '-'}\nDevice: {_device(a['user_agent'])}  ({(a['user_agent'] or '-')[:90]})"
             )
@@ -142,13 +145,12 @@ def website_console():
     open_ips = {a["ip"] for a in open_alerts}
     per_ip["usernames_tried"] = per_ip["usernames_tried"].fillna("").str.replace(",", ", ").str.slice(0, 120)
     per_ip["device"] = per_ip.pop("user_agent").map(_device)
-    per_ip["status"] = per_ip["ip"].map(lambda ip: "BLOCKED" if ip in blocked_set else "BLOCKED (SQL injection)"
-                                        if ip in sqli_blocked else "ALERT" if ip in open_ips else "ok")
+    per_ip["status"] = per_ip["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
     per_ip["first_seen"] = per_ip["first_seen"].map(_local)
     per_ip["last_seen"] = per_ip["last_seen"].map(_local)
     st.dataframe(per_ip, width="stretch", hide_index=True)
 
-    candidates = [ip for ip in per_ip["ip"] if ip not in blocked_set | sqli_blocked and ip not in protected]
+    candidates = [ip for ip in per_ip["ip"] if ip not in set().union(*blocks.values()) and ip not in protected]
     if candidates:
         c_ip, c_btn = st.columns([4, 1])
         sel = c_ip.selectbox("Block any IP manually", candidates, key="web_manual_ip")
@@ -165,12 +167,29 @@ def website_console():
     st.dataframe(latest[["time", "ip", "username", "result", "device", "user_agent"]], width="stretch", hide_index=True)
 
 
-def _sqli_status(ip, sqli_blocked, web_blocked, open_ips):
-    if ip in sqli_blocked:
-        return "BLOCKED (SQL injection)"
-    if ip in web_blocked:
-        return "BLOCKED (brute force)"
-    return "ALERT" if ip in open_ips else "not blocked"
+BLOCK_PAGES = {"brute force": "Website Brute Force page", "SQL injection": "SQL Injection Monitoring page",
+               "XSS": "XSS Monitoring page"}
+INJECTION_PAGES = {"sqli": {"label": "SQL injection", "events": EVENT_TYPES},
+                   "xss": {"label": "XSS", "events": XSS_EVENT_TYPES}}
+
+
+def _website_blocks():
+    """IPs the website refuses (HTTP 403), by the page that blocked them; target_site honours all three."""
+    blocks = {"brute force": {b["ip"] for b in db.get_web_alerts(["blocked"])}}
+    for kind, spec in INJECTION_PAGES.items():
+        blocks[spec["label"]] = {b["ip"] for b in db.get_injection_alerts(kind, ["blocked"])}
+    return blocks
+
+
+def _block_status(ip, blocks, open_ips):
+    by = [name for name, ips in blocks.items() if ip in ips]
+    return f"BLOCKED ({', '.join(by)})" if by else "ALERT" if ip in open_ips else "not blocked"
+
+
+def _blocked_elsewhere(ip, blocks, own):
+    """'blocked on the ... page' for blocks made on the other pages, else ''."""
+    pages = [BLOCK_PAGES[name] for name, ips in blocks.items() if name != own and ip in ips]
+    return f"blocked on the {' and the '.join(pages)}" if pages else ""
 
 
 @st.fragment(run_every=3)
@@ -180,7 +199,7 @@ def sqli_monitor():
     blocked = db.get_sqli_alerts(["blocked"])
     all_alerts = db.get_sqli_alerts(["open", "dismissed", "blocked", "unblocked"])
     sqli_blocked = {b["ip"] for b in blocked}
-    web_blocked = {b["ip"] for b in db.get_web_alerts(["blocked"])}
+    blocks = _website_blocks()
     protected = responder.protected_ips
 
     per_ip = pd.DataFrame(db.get_sqli_stats_by_ip(), columns=[
@@ -202,7 +221,7 @@ def sqli_monitor():
             info.text(
                 f"IP {a['ip']}  |  {a['events']} suspicious input(s)  |  severity {a['max_severity']}"
                 f"{'  |  REPEATED ATTEMPTS' if a['repeated'] else ''}  |  "
-                f"{'blocked on the Website Brute Force page' if a['ip'] in web_blocked else 'still allowed to visit'}\n"
+                f"{_blocked_elsewhere(a['ip'], blocks, 'SQL injection') or 'still allowed to visit'}\n"
                 f"First at {_local(a['raised_at'])}, last at {_local(a['updated_at'])}  |  endpoints: {a['endpoints'] or '-'}\n"
                 f"Last reason: {a['last_reason']}\nDevice: {_device(a['user_agent'])}  ({(a['user_agent'] or '-')[:90]})"
             )
@@ -220,8 +239,9 @@ def sqli_monitor():
         st.caption("No IPs blocked from this page.")
     for b in blocked:
         info, c_unblock = st.columns([7, 1])
-        also = "  |  also blocked on the Website Brute Force page" if b["ip"] in web_blocked else ""
-        info.text(f"{b['ip']}  |  blocked at {_local(b['updated_at'])}  |  severity {b['max_severity']}{also}")
+        also = _blocked_elsewhere(b["ip"], blocks, "SQL injection")
+        info.text(f"{b['ip']}  |  blocked at {_local(b['updated_at'])}  |  severity {b['max_severity']}"
+                  f"{'  |  also ' + also if also else ''}")
         if c_unblock.button("Unblock", key=f"sqli_unblock_{b['id']}"):
             db.set_sqli_alert_status(b["ip"], "blocked", "unblocked")
             st.rerun()
@@ -241,7 +261,7 @@ def sqli_monitor():
     open_ips = {a["ip"] for a in open_alerts}
     per_ip["repeated"] = per_ip["repeated"].map({1: "yes", 0: "no"})
     per_ip["device"] = per_ip.pop("user_agent").map(_device)
-    per_ip["block_status"] = per_ip["ip"].map(lambda ip: _sqli_status(ip, sqli_blocked, web_blocked, open_ips))
+    per_ip["block_status"] = per_ip["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
     per_ip["first_seen"] = per_ip["first_seen"].map(_local)
     per_ip["last_seen"] = per_ip["last_seen"].map(_local)
     st.dataframe(per_ip, width="stretch", hide_index=True)
@@ -260,7 +280,7 @@ def sqli_monitor():
     events = pd.DataFrame(db.get_sqli_events("live", limit=200))
     events["time"] = events["ts"].map(_local)
     events["event"] = events["event_type"].map(EVENT_TYPES)
-    events["block_status"] = events["ip"].map(lambda ip: _sqli_status(ip, sqli_blocked, web_blocked, open_ips))
+    events["block_status"] = events["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
     events["device"] = events["user_agent"].map(_device)
     st.dataframe(
         events[["time", "ip", "endpoint", "field", "event", "severity", "reason", "excerpt", "fingerprint",
@@ -269,6 +289,296 @@ def sqli_monitor():
     )
     st.caption("Times are local; the database stores UTC. Excerpts are trimmed, printable-only copies of the input; "
                "passwords are never inspected or stored.")
+
+
+@st.fragment(run_every=3)
+def xss_monitor():
+    """Live XSS events from target_site.py (source='live'), and the owner's block decision."""
+    open_alerts = db.get_xss_alerts(["open"])
+    blocked = db.get_xss_alerts(["blocked"])
+    all_alerts = db.get_xss_alerts(["open", "dismissed", "blocked", "unblocked"])
+    xss_blocked = {b["ip"] for b in blocked}
+    blocks = _website_blocks()
+    protected = responder.protected_ips
+
+    per_ip = pd.DataFrame(db.get_xss_stats_by_ip(), columns=[
+        "ip", "suspicious_inputs", "db_errors", "repeated", "endpoints", "user_agent", "first_seen", "last_seen",
+        "max_severity",
+    ])
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("XSS Alerts (total)", sum(1 for a in all_alerts if a["endpoints"]))  # not manual blocks
+    m2.metric("Unique Source IPs", len(per_ip))
+    m3.metric("Suspicious Inputs", int(per_ip["suspicious_inputs"].sum()))
+    m4.metric("Open Alerts", len(open_alerts))
+    m5.metric("Blocked IPs", len(blocked))
+
+    st.subheader(f"Alerts needing your action ({len(open_alerts)})")
+    for a in open_alerts:
+        with st.container(border=True):
+            info, c_block, c_dismiss = st.columns([6, 1, 1])
+            info.text(
+                f"IP {a['ip']}  |  {a['events']} suspicious input(s)  |  severity {a['max_severity']}"
+                f"{'  |  REPEATED ATTEMPTS' if a['repeated'] else ''}  |  "
+                f"{_blocked_elsewhere(a['ip'], blocks, 'XSS') or 'still allowed to visit'}\n"
+                f"First at {_local(a['raised_at'])}, last at {_local(a['updated_at'])}  |  endpoints: {a['endpoints'] or '-'}\n"
+                f"Last reason: {a['last_reason']}\nDevice: {_device(a['user_agent'])}  ({(a['user_agent'] or '-')[:90]})"
+            )
+            is_protected = a["ip"] in protected
+            if c_block.button("Block IP", key=f"xss_block_{a['id']}", type="primary", disabled=is_protected,
+                              help="This PC's own address can't be blocked" if is_protected else None):
+                db.xss_block_ip(a["ip"])
+                st.rerun()
+            if c_dismiss.button("Dismiss", key=f"xss_dismiss_{a['id']}"):
+                db.set_xss_alert_status(a["ip"], "open", "dismissed")
+                st.rerun()
+
+    st.subheader(f"Blocked IPs ({len(blocked)})")
+    if not blocked:
+        st.caption("No IPs blocked from this page.")
+    for b in blocked:
+        info, c_unblock = st.columns([7, 1])
+        also = _blocked_elsewhere(b["ip"], blocks, "XSS")
+        info.text(f"{b['ip']}  |  blocked at {_local(b['updated_at'])}  |  severity {b['max_severity']}"
+                  f"{'  |  also ' + also if also else ''}")
+        if c_unblock.button("Unblock", key=f"xss_unblock_{b['id']}"):
+            db.set_xss_alert_status(b["ip"], "blocked", "unblocked")
+            st.rerun()
+
+    if per_ip.empty:
+        st.info("No XSS attempts yet. Open the website's login or plan search page to test.")
+        return
+
+    head, c_clear = st.columns([5, 1])
+    head.subheader("Source IPs")
+    with c_clear.popover("Clear XSS history", width="stretch"):
+        st.write(f"Delete all live XSS events from {len(per_ip)} IPs and their old alerts? "
+                 "Blocked IPs stay blocked. Lab events are kept. This can't be undone.")
+        if st.button("Yes, clear history", key="xss_clear_history", type="primary"):
+            db.clear_xss_history("live")
+            st.rerun()
+    open_ips = {a["ip"] for a in open_alerts}
+    per_ip["repeated"] = per_ip["repeated"].map({1: "yes", 0: "no"})
+    per_ip["device"] = per_ip.pop("user_agent").map(_device)
+    per_ip["block_status"] = per_ip["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
+    per_ip["first_seen"] = per_ip["first_seen"].map(_local)
+    per_ip["last_seen"] = per_ip["last_seen"].map(_local)
+    st.dataframe(per_ip, width="stretch", hide_index=True)
+
+    candidates = [ip for ip in per_ip["ip"] if ip not in xss_blocked and ip not in protected]
+    if candidates:
+        c_ip, c_btn = st.columns([4, 1])
+        sel = c_ip.selectbox("Block any IP manually", candidates, key="xss_manual_ip")
+        if c_btn.button("Block selected IP", key="xss_manual_block", width="stretch"):
+            row = per_ip.loc[per_ip["ip"] == sel].iloc[0]
+            db.xss_block_ip(sel, int(row["suspicious_inputs"]), "Blocked manually from the XSS page",
+                            severity=row["max_severity"])
+            st.rerun()
+
+    st.subheader("Recent suspicious events")
+    events = pd.DataFrame(db.get_xss_events("live", limit=200))
+    events["time"] = events["ts"].map(_local)
+    events["event"] = events["event_type"].map(XSS_EVENT_TYPES)
+    events["block_status"] = events["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
+    events["device"] = events["user_agent"].map(_device)
+    st.dataframe(
+        events[["time", "ip", "endpoint", "field", "event", "severity", "reason", "excerpt", "fingerprint",
+                "block_status", "device"]],
+        width="stretch", hide_index=True,
+    )
+    st.caption("Times are local; the database stores UTC. Excerpts are trimmed, printable-only copies of the input; "
+               "passwords are never inspected or stored.")
+    
+    # Threat Intelligence & AI Analysis Section
+    if not per_ip.empty:
+        st.markdown("---")
+        st.markdown("## 🛡️ Threat Intelligence & AI Analysis")
+        
+        # Import threat intelligence components
+        from src.threat_intel_analyzer import ThreatIntelAnalyzer
+        from src.explainable_ai import ExplainableAI
+        from src.auto_response import AutomatedResponseEngine, AutomationLevel, ActionType
+        
+        # Initialize if not in session state
+        if 'threat_analyzer' not in st.session_state:
+            st.session_state.threat_analyzer = ThreatIntelAnalyzer(db)
+        if 'ai_engine' not in st.session_state:
+            st.session_state.ai_engine = ExplainableAI()
+        if 'auto_responder' not in st.session_state:
+            st.session_state.auto_responder = AutomatedResponseEngine(
+                db, st.session_state.ai_engine, 
+                automation_level=AutomationLevel.SEMI_AUTOMATIC
+            )
+        
+        threat_analyzer = st.session_state.threat_analyzer
+        ai_engine = st.session_state.ai_engine
+        auto_responder = st.session_state.auto_responder
+        
+        with st.expander("🔬 Analyze Specific IP", expanded=False):
+            analyze_ip = st.selectbox(
+                "Select IP to analyze",
+                per_ip["ip"].tolist(),
+                key="xss_analyze_ip_select"
+            )
+            
+            if st.button("🚀 Run Threat Intelligence & AI Analysis", key="xss_run_ti_analysis", type="primary"):
+                with st.spinner(f"Analyzing {analyze_ip} with AI..."):
+                    # Get threat analysis
+                    analysis = threat_analyzer.analyze_ip(analyze_ip, include_patterns=True)
+                    
+                    # Store in session state so it persists
+                    st.session_state.xss_analysis_result = {
+                        "ip": analyze_ip,
+                        "analysis": analysis
+                    }
+            
+            # Display analysis if available
+            if 'xss_analysis_result' in st.session_state and st.session_state.xss_analysis_result:
+                result = st.session_state.xss_analysis_result
+                analyze_ip = result["ip"]
+                analysis = result["analysis"]
+                
+                st.markdown(f"### 📊 Analysis Results for {analyze_ip}")
+                
+                # Risk Assessment
+                st.markdown("#### 🎯 Risk Assessment")
+                risk = analysis["risk_assessment"]
+                r1, r2, r3, r4 = st.columns(4)
+                r1.metric("Composite Score", f"{risk['composite_score']}/100")
+                r2.metric("Risk Level", f"{risk['risk_color']} {risk['risk_level']}")
+                r3.metric("AbuseIPDB", f"{risk['abuseipdb_score']}/100")
+                r4.metric("Pattern Score", f"+{risk['pattern_score']}")
+                
+                # Threat Intelligence Data
+                st.markdown("#### 🌐 Threat Intelligence")
+                t1, t2, t3 = st.columns(3)
+                t1.metric("Country", analysis.get("country", "Unknown"))
+                t2.metric("ISP", analysis.get("isp", "Unknown")[:30])
+                t3.metric("Reports", analysis.get("total_reports", 0))
+                
+                # Attack Patterns
+                patterns = analysis.get("patterns", {})
+                if patterns:
+                    st.markdown("#### 🎯 Attack Patterns")
+                    
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        st.markdown("**Attack Profile**")
+                        corr = patterns.get("cross_module_correlation", {})
+                        st.caption(f"**Sophistication:** {corr.get('sophistication_level', 'Unknown')}")
+                        st.caption(f"**Attack Types:** {', '.join(corr.get('attack_types', []))}")
+                        st.caption(f"**Multi-vector:** {'Yes ⚠️' if corr.get('is_multi_vector') else 'No'}")
+                    
+                    with col2:
+                        st.markdown("**Temporal Analysis**")
+                        temporal = patterns.get("temporal_analysis", {})
+                        if temporal.get("has_data"):
+                            st.caption(f"**Total Events:** {temporal.get('total_events', 0)}")
+                            st.caption(f"**Automated:** {'Yes 🤖' if temporal.get('is_automated') else 'No'}")
+                            st.caption(f"**Burst Attacks:** {temporal.get('burst_attacks', 0)}")
+                
+                # AI-POWERED INCIDENT RESPONSE
+                st.markdown("---")
+                st.markdown("### 🤖 AI-Powered Incident Response (Explainable AI)")
+                
+                # Get AI decision
+                alert_data = {
+                    "type": "xss",
+                    "severity": analysis.get("risk_assessment", {}).get("risk_level", "UNKNOWN"),
+                    "is_blocked": db.is_web_blocked(analyze_ip)
+                }
+                
+                ai_decision = auto_responder.process_incident(
+                    ip=analyze_ip,
+                    threat_analysis=analysis,
+                    alert_data=alert_data
+                )
+                
+                # Decision Overview
+                dec_col1, dec_col2, dec_col3, dec_col4 = st.columns(4)
+                
+                action_emoji = {
+                    "block_ip": "🚫",
+                    "rate_limit": "⏱️",
+                    "escalate": "🚨",
+                    "alert_team": "📢",
+                    "monitor": "👁️",
+                    "dismiss": "✅"
+                }
+                
+                dec_col1.metric(
+                    "Recommended Action",
+                    f"{action_emoji.get(ai_decision.action_type.value, '📋')} {ai_decision.action_type.value.replace('_', ' ').title()}"
+                )
+                dec_col2.metric("AI Confidence", f"{ai_decision.ai_decision.confidence:.0%}")
+                dec_col3.metric("Confidence Level", ai_decision.ai_decision.confidence_level.value.replace('_', ' ').title())
+                dec_col4.metric("Action Status", ai_decision.status.value.replace('_', ' ').title())
+                
+                # Primary Explanation
+                st.markdown("#### 💡 AI Decision Explanation")
+                st.info(f"**Primary Reason:** {ai_decision.ai_decision.primary_reason}")
+                
+                # Decision Factors (Explainable AI)
+                with st.expander("🔍 Decision Factors (Explainable AI)", expanded=True):
+                    st.markdown("*Understanding the AI's decision-making process:*")
+                    
+                    for i, factor in enumerate(ai_decision.ai_decision.factors, 1):
+                        factor_emoji = "⚠️" if factor.impact == "negative" else "✅" if factor.impact == "positive" else "○"
+                        
+                        factor_col1, factor_col2 = st.columns([3, 1])
+                        
+                        with factor_col1:
+                            st.markdown(f"**{i}. {factor_emoji} {factor.name}**")
+                            st.caption(f"{factor.explanation}")
+                        
+                        with factor_col2:
+                            st.caption(f"**Value:** {factor.value}")
+                            st.caption(f"**Weight:** {factor.weight:.0%}")
+                            st.caption(f"**Impact:** {factor.impact}")
+                        
+                        if i < len(ai_decision.ai_decision.factors):
+                            st.markdown("---")
+                
+                # Expected Impact
+                st.markdown("#### 📊 Expected Impact")
+                st.warning(ai_decision.ai_decision.expected_impact)
+                
+                # Alternative Actions
+                if ai_decision.ai_decision.alternative_actions:
+                    with st.expander("🔄 Alternative Actions"):
+                        st.markdown("*Other actions you might consider:*")
+                        for alt_action, reason in ai_decision.ai_decision.alternative_actions:
+                            st.markdown(f"**{action_emoji.get(alt_action.value, '📋')} {alt_action.value.replace('_', ' ').title()}**")
+                            st.caption(f"└─ {reason}")
+                
+                # Execution Steps
+                with st.expander("📋 Execution Steps", expanded=False):
+                    st.markdown("*Follow these steps to execute the recommended action:*")
+                    for step in ai_decision.ai_decision.execution_steps:
+                        st.markdown(f"- {step}")
+                
+                # Action Buttons
+                st.markdown("#### ⚡ Take Action")
+                action_col1, action_col2, action_col3 = st.columns(3)
+                
+                with action_col1:
+                    # Same owner-controlled website block as the Block IP button above
+                    if db.is_web_blocked(analyze_ip):
+                        st.info("🚫 This IP is already blocked on the website")
+                    elif ai_decision.action_type == ActionType.BLOCK_IP:
+                        is_protected = analyze_ip in protected
+                        if st.button(f"🚫 Block {analyze_ip} on the website", type="primary",
+                                     key=f"xss_ai_block_{analyze_ip}", disabled=is_protected,
+                                     help="This PC's own address can't be blocked" if is_protected else None):
+                            db.xss_block_ip(analyze_ip, reason="Blocked from the XSS page's AI analysis")
+                            st.rerun()
+                
+                with action_col2:
+                    if st.button("📄 Generate Incident Report", key=f"xss_ai_report_{analyze_ip}"):
+                        st.info("Report generation will be added in next update")
+                
+                with action_col3:
+                    if st.button("👁️ Set Enhanced Monitoring", key=f"xss_ai_monitor_{analyze_ip}"):
+                        st.info("Enhanced monitoring will be added in next update")
 
 
 @st.fragment
@@ -327,6 +637,63 @@ def sqli_lab_panel():
                      width="stretch", hide_index=True)
 
 
+@st.fragment
+def xss_lab_panel():
+    """Educational lab: harmless test inputs against deliberately vulnerable demo code."""
+    st.warning(
+        "Educational lab, isolated from the website. Each run demonstrates XSS detection without executing scripts. "
+        "Lab events are labelled `lab`, come from `lab-sandbox`, "
+        "and never raise alerts or block anyone."
+    )
+    c_sc, c_pre = st.columns(2)
+    scenario = c_sc.selectbox("Scenario", list(xss_lab.SCENARIOS), key="xss_lab_scenario",
+                              format_func=lambda s: xss_lab.SCENARIOS[s]["title"])
+    presets = xss_lab.preset_inputs(scenario) + [("Custom input", "")]
+    idx = c_pre.selectbox("Test input", range(len(presets)), format_func=lambda i: presets[i][0],
+                          key=f"xss_lab_preset_{scenario}")
+    value = st.text_input("Input sent for XSS detection", value=presets[idx][1],
+                          max_chars=xss_lab.MAX_INPUT_CHARS, key=f"xss_lab_value_{scenario}_{idx}")
+    if st.button("Run in sandbox", type="primary", key="xss_lab_run"):
+        st.session_state.xss_lab_result = xss_lab.run_lab(scenario, value, db)
+
+    r = st.session_state.get("xss_lab_result")
+    if r is not None:
+        show = {"confirmed_xss": st.error, "suspicious_xss": st.warning}
+        show.get(r.event_type, st.success)(r.verdict)
+        if r.detection:
+            st.caption(f"Detector: {r.detection.severity} | {', '.join(r.detection.indicators)} | "
+                       f"fingerprint {r.detection.fingerprint}")
+
+        left, right = st.columns(2)
+        for col, title, code, is_vulnerable in (
+            (left, "Vulnerable: input pasted into the HTML", r.vulnerable_html, True),
+            (right, "Secure: contextual output encoding", r.secure_html, False),
+        ):
+            with col:
+                st.markdown(f"**{title}**")
+                st.code(code, language="html")  # shown as text, never rendered
+                if not is_vulnerable:
+                    st.caption("✅ The input stays text" if r.secure_safe else "⚠️ The secure version changed the markup")
+                elif r.event_type == "confirmed_xss":
+                    st.caption("⚠️ Adds script a browser would run (lab structure check; nothing is executed here)")
+                elif r.added:
+                    st.caption(f"Changes the markup ({', '.join(r.added)[:120]}) but adds no script")
+                else:
+                    st.caption("Markup unchanged: the input stays text")
+
+    lab_events = pd.DataFrame(db.get_xss_events("lab", limit=50))
+    if not lab_events.empty:
+        head, c_clear = st.columns([5, 1])
+        head.subheader("Lab events (educational, not real visitors)")
+        if c_clear.button("Clear lab events", key="xss_lab_clear", width="stretch"):
+            db.clear_xss_history("lab")
+            st.rerun()
+        lab_events["time"] = lab_events["ts"].map(_local)
+        lab_events["event"] = lab_events["event_type"].map(XSS_EVENT_TYPES)
+        st.dataframe(lab_events[["time", "source", "endpoint", "event", "severity", "excerpt", "reason"]],
+                     width="stretch", hide_index=True)
+
+
 def sqli_page():
     st.title("SQL Injection Monitoring")
     st.caption(
@@ -340,6 +707,151 @@ def sqli_page():
         sqli_monitor()
     with tab_lab:
         sqli_lab_panel()
+
+
+def xss_page():
+    st.title("XSS Monitoring")
+    st.caption(
+        "Cross-Site Scripting (XSS) detection on NimbusHost login username and plan search (`python target_site.py`). "
+        f"An alert opens on an IP's first suspicious script; {XSS_REPEAT_THRESHOLD} within "
+        f"{XSS_REPEAT_WINDOW_SECONDS // 60} min are also logged as repeated attempts. The site sanitizes all output "
+        "(nothing is executed) until you click Block; blocked IPs get HTTP 403 on every page."
+    )
+    tab_live, tab_lab = st.tabs(["Live monitoring (real visitors)", "Educational lab (isolated)"])
+    with tab_live:
+        xss_monitor()
+    with tab_lab:
+        xss_lab_panel()
+
+
+SEVERITY_RANK = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
+ALL_STATUSES = ["open", "dismissed", "blocked", "unblocked"]
+
+
+def _bf_severity(wrong_passwords):
+    """Brute-force alerts carry no severity of their own: High once an IP doubles the alert threshold."""
+    n, t = wrong_passwords, WEB_BRUTE_FORCE_THRESHOLD
+    return "High" if n >= 2 * t else "Medium" if n >= t else "Low"
+
+
+def _all_alerts():
+    """Every alert from the three website detectors, in one shape."""
+    rows = [{"system": "Brute force", "ip": a["ip"], "status": a["status"], "severity": _bf_severity(a["failures"]),
+             "activity": f"{a['failures']} wrong password(s)", "raised_at": a["raised_at"],
+             "updated_at": a["updated_at"], "user_agent": a["user_agent"]} for a in db.get_web_alerts(ALL_STATUSES)]
+    for kind, spec in INJECTION_PAGES.items():
+        rows += [{"system": spec["label"], "ip": a["ip"], "status": a["status"], "severity": a["max_severity"],
+                  "activity": f"{a['events']} suspicious input(s){', repeated' if a['repeated'] else ''}",
+                  "raised_at": a["raised_at"], "updated_at": a["updated_at"], "user_agent": a["user_agent"]}
+                 for a in db.get_injection_alerts(kind, ALL_STATUSES)]
+    return rows
+
+
+def _threats_by_ip():
+    """Per IP and system: how many detections (wrong passwords or suspicious inputs), worst severity, last seen."""
+    rows = [{"ip": s["ip"], "system": "Brute force", "detections": s["wrong_passwords"],
+             "severity": _bf_severity(s["wrong_passwords"]), "last_seen": s["last_seen"], "user_agent": s["user_agent"]}
+            for s in db.get_login_stats_by_ip() if s["wrong_passwords"]]
+    for kind, spec in INJECTION_PAGES.items():
+        rows += [{"ip": s["ip"], "system": spec["label"], "detections": s["suspicious_inputs"],
+                  "severity": s["max_severity"], "last_seen": s["last_seen"], "user_agent": s["user_agent"]}
+                 for s in db.get_injection_stats_by_ip(kind) if s["suspicious_inputs"]]
+    return pd.DataFrame(rows, columns=["ip", "system", "detections", "severity", "last_seen", "user_agent"])
+
+
+def _recent_detections(limit=500):
+    """The latest wrong passwords and suspicious inputs (live visitors only), newest first."""
+    rows = [{"ts": r["ts"], "system": "Brute force", "ip": r["ip"], "event": "Wrong password", "severity": "-",
+             "endpoint": "/login", "user_agent": r["user_agent"]}
+            for r in db.get_recent_login_attempts(limit=limit) if r["outcome"] == "failed"]
+    for kind, spec in INJECTION_PAGES.items():
+        rows += [{"ts": e["ts"], "system": spec["label"], "ip": e["ip"],
+                  "event": spec["events"].get(e["event_type"], e["event_type"]), "severity": e["severity"],
+                  "endpoint": e["endpoint"], "user_agent": e["user_agent"]}
+                 for e in db.get_injection_events(kind, "live", limit=limit)]
+    df = pd.DataFrame(rows, columns=["ts", "system", "ip", "event", "severity", "endpoint", "user_agent"])
+    return df.sort_values("ts", ascending=False)
+
+
+@st.fragment(run_every=3)
+def security_overview():
+    """All three website detectors in one read-only view; blocking stays on each system's own page."""
+    st.title("Security Overview")
+    st.caption("Brute force, SQL injection and XSS on the NimbusHost website (`python target_site.py`), live visitors "
+               "only (lab runs are left out). Block, unblock or dismiss on each system's page; nothing is blocked "
+               "automatically, and this PC's own address is never blocked.")
+    alerts, threats, blocks = _all_alerts(), _threats_by_ip(), _website_blocks()
+    open_alerts = [a for a in alerts if a["status"] == "open"]
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Open Alerts", len(open_alerts))
+    m2.metric("Critical / High Open", sum(a["severity"] in ("Critical", "High") for a in open_alerts))
+    m3.metric("Attacking IPs", threats["ip"].nunique())
+    m4.metric("Blocked IPs", len(set().union(*blocks.values())))
+    m5.metric("Detections", int(threats["detections"].sum()))
+
+    systems = {"Brute force": ("brute force", website_page, "🔐"),
+               "SQL injection": ("SQL injection", sqli_page_ref, "💉"), "XSS": ("XSS", xss_page_ref, "📜")}
+    for col, (name, (block_key, page_ref, icon)) in zip(st.columns(3), systems.items()):
+        with col.container(border=True):
+            st.markdown(f"**{icon} {name}**")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Open alerts", sum(a["system"] == name for a in open_alerts))
+            c2.metric("Blocked IPs", len(blocks[block_key]))
+            c3.metric("Detections", int(threats.loc[threats["system"] == name, "detections"].sum()))
+            st.page_link(page_ref, label=f"Open {BLOCK_PAGES[block_key]}", icon=icon)
+
+    open_ips = {a["ip"] for a in open_alerts}
+    st.subheader(f"Open alerts, all systems ({len(open_alerts)})")
+    if open_alerts:
+        df = pd.DataFrame(open_alerts)
+        df["rank"] = df["severity"].map(SEVERITY_RANK)
+        df = df.sort_values(["rank", "updated_at"], ascending=False)
+        df["block_status"] = df["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
+        df["raised"] = df["raised_at"].map(_local)
+        df["last_activity"] = df["updated_at"].map(_local)
+        df["device"] = df["user_agent"].map(_device)
+        st.dataframe(df[["system", "ip", "severity", "activity", "raised", "last_activity", "block_status", "device"]],
+                     width="stretch", hide_index=True)
+    else:
+        st.success("No open alerts on any system.")
+
+    if threats.empty:
+        st.info("No attacks seen yet. Wrong passwords, suspicious SQL and suspicious HTML/JavaScript on the website "
+                "will show up here.")
+        return
+
+    st.subheader("Top attacking IPs")
+    threats["rank"] = threats["severity"].map(SEVERITY_RANK)
+    top = (threats.sort_values("rank").groupby("ip", as_index=False)
+           .agg(systems=("system", lambda s: ", ".join(sorted(set(s)))), detections=("detections", "sum"),
+                worst_severity=("severity", "last"), rank=("rank", "max"), last_seen=("last_seen", "max"),
+                user_agent=("user_agent", "last"))
+           .sort_values(["rank", "detections"], ascending=False).head(15))
+    top["block_status"] = top["ip"].map(lambda ip: _block_status(ip, blocks, open_ips))
+    top["last_seen"] = top["last_seen"].map(_local)
+    top["device"] = top["user_agent"].map(_device)
+    st.dataframe(top[["ip", "systems", "detections", "worst_severity", "last_seen", "block_status", "device"]],
+                 width="stretch", hide_index=True)
+
+    recent = _recent_detections()
+    if recent.empty:
+        return
+    recent["time"] = pd.to_datetime(recent["ts"], utc=True, format="ISO8601").dt.tz_convert(LOCAL_TZ)
+    st.subheader("Detections over time")
+    fig = px.histogram(recent, x="time", color="system", nbins=40,
+                       color_discrete_map={"Brute force": "#e4572e", "SQL injection": "#4c78a8", "XSS": "#b279a2"})
+    fig.update_layout(height=280, margin=dict(l=0, r=0, t=10, b=0), bargap=0.1, yaxis_title="detections",
+                      xaxis_title=None, legend_title_text=None)
+    st.plotly_chart(fig, width="stretch")
+
+    st.subheader("Latest detections, all systems")
+    recent["time"] = recent["ts"].map(_local)
+    recent["device"] = recent["user_agent"].map(_device)
+    st.dataframe(recent[["time", "system", "ip", "event", "severity", "endpoint", "device"]].head(200),
+                 width="stretch", hide_index=True)
+    st.caption("Times are local. The chart and the list show the latest 500 detections per system; the counts above "
+               "cover everything stored. Passwords are never stored.")
 
 
 def _hide_banner(name: str, alert_ids: frozenset):
@@ -363,7 +875,7 @@ def _alert_banner(name: str, text: str, alert_ids: frozenset, closable: bool):
 @st.fragment(run_every=3)
 def web_alert_notifier(closable: bool = False):
     """Website notifications shown on every page (toast once per alert, banner while any is open).
-    closable: the SOC Console's banners get an X; the two monitoring pages keep theirs."""
+    closable: the SOC Console's banners get an X; the monitoring pages keep theirs."""
     open_alerts = db.get_web_alerts(["open"])
     seen = st.session_state.setdefault("seen_web_alerts", set())
     for a in open_alerts:
@@ -383,27 +895,44 @@ def web_alert_notifier(closable: bool = False):
     _alert_banner("sqli", f"{len(sqli_open)} SQL injection alert(s): block or dismiss them on the SQL Injection "
                   "Monitoring page", frozenset(a["id"] for a in sqli_open), closable)
 
+    xss_open = db.get_xss_alerts(["open"])
+    seen_xss = st.session_state.setdefault("seen_xss_alerts", set())
+    for a in xss_open:
+        if (a["id"], a["repeated"]) not in seen_xss:
+            seen_xss.add((a["id"], a["repeated"]))
+            what = "repeated XSS attempts" if a["repeated"] else "suspicious HTML/JavaScript input"
+            st.toast(f"XSS alert: {what} from {a['ip']} ({a['max_severity']})", icon="📜")
+    _alert_banner("xss", f"{len(xss_open)} XSS alert(s): block or dismiss them on the XSS Monitoring page",
+                  frozenset(a["id"] for a in xss_open), closable)
+
 
 def _soc_page():
     """The SOC console is the rest of this script, below the navigation."""
 
 
-# Separate pages in a top bar, each with its own URL (/, /website-brute-force and /sql-injection)
+# Separate pages in a top bar, each with its own URL (/, /overview, /website-brute-force, /sql-injection and
+# /xss-monitoring)
 website_page = st.Page(website_console, title="Website Brute Force", icon="🔐", url_path="website-brute-force")
 sqli_page_ref = st.Page(sqli_page, title="SQL Injection Monitoring", icon="💉", url_path="sql-injection")
+xss_page_ref = st.Page(xss_page, title="XSS Monitoring", icon="📜", url_path="xss-monitoring")
+overview_page = st.Page(security_overview, title="Security Overview", icon="📊", url_path="overview")
+MONITOR_PATHS = ("overview", "website-brute-force", "sql-injection", "xss-monitoring")
 page = st.navigation(
-    [st.Page(_soc_page, title="SOC Console", icon="🛡️", url_path="soc", default=True), website_page, sqli_page_ref],
+    [st.Page(_soc_page, title="SOC Console", icon="🛡️", url_path="soc", default=True), overview_page, website_page,
+     sqli_page_ref, xss_page_ref],
     position="top",
 )
-web_alert_notifier(closable=page.url_path not in ("website-brute-force", "sql-injection"))
+web_alert_notifier(closable=page.url_path not in MONITOR_PATHS)
 page.run()
-if page.url_path in ("website-brute-force", "sql-injection"):
+if page.url_path in MONITOR_PATHS:
     st.stop()
 
 # --- Sidebar ---
 st.sidebar.title("CyberShield AI SOC")
+st.sidebar.page_link(overview_page, label="Security Overview (all website threats)", icon="📊")
 st.sidebar.page_link(website_page, label="Check Website Brute Force", icon="🔐")
 st.sidebar.page_link(sqli_page_ref, label="Check SQL Injection", icon="💉")
+st.sidebar.page_link(xss_page_ref, label="Check XSS Monitoring", icon="📜")
 live_refresh = st.sidebar.toggle("Auto-Stream Live Updates (3s)", value=True)
 st.sidebar.caption(
     f"Firewall: {'REAL ENFORCEMENT' if ENFORCE_REAL_FIREWALL else 'RECOMMENDED'} (TTL {BLOCK_TTL_MINUTES}m)"
@@ -504,12 +1033,18 @@ if st.sidebar.button("Execute Real OS Block", width="stretch"):
 
 st.title("CyberShield AI — Predictive Threat Intelligence & Autonomous Incident Response")
 with st.container(border=True):
+    st.markdown("**Security Overview** — brute force, SQL injection and XSS alerts and threats in one dashboard.")
+    st.page_link(overview_page, label="Open Security Overview", icon="📊")
     st.markdown("**Website Brute Force check** — see every login attempt on the NimbusHost site by IP, "
                 "get alerts on repeated wrong passwords, and block or unblock IPs.")
     st.page_link(website_page, label="Open Website Brute Force page", icon="🔐")
     st.markdown("**SQL Injection Monitoring** — suspicious SQL in the website's login and search inputs, by IP, "
                 "with owner-controlled blocking and an isolated educational lab.")
     st.page_link(sqli_page_ref, label="Open SQL Injection Monitoring page", icon="💉")
+    
+    st.markdown("**XSS Monitoring** — Cross-Site Scripting detection in the website's inputs, by IP, "
+                "with owner-controlled blocking and an isolated educational lab.")
+    st.page_link(xss_page_ref, label="Open XSS Monitoring page", icon="📜")
 
 
 @st.fragment(run_every=(3 if live_refresh else None))

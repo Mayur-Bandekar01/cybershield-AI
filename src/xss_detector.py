@@ -49,6 +49,11 @@ URL_ATTRS = {"href", "src", "action", "formaction", "xlink:href", "data", "backg
              "dynsrc", "codebase"}
 ANIMATION_TAGS = {"animate", "set", "animatemotion", "animatetransform"}
 SVG_ACTIVE_TAGS = {"script", "foreignobject", "handler", "listener"}
+EVENT_TYPES = {  # event_type -> label, same shape as sqli_detector.EVENT_TYPES
+    "suspicious_xss": "Suspicious XSS pattern detected",
+    "repeated_xss_attempts": "Repeated XSS injection attempts",
+    "confirmed_xss": "Confirmed XSS (isolated lab test)",
+}
 
 _PCT = re.compile(r"%[0-9a-fA-F]{2}")
 _JS_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\})")
@@ -385,6 +390,6 @@ def _inspect(value: str) -> Optional[Detection]:
         severity=severity,
         indicators=tuple(order) + (("evasion",) if evasion else ()),
         reasons=tuple(best[c][1] for c in order) + tuple(f"evasion: {e}" for e in evasion),
-        fingerprint=f"{','.join(tokens)[:40]}:{digest}",
+        fingerprint=f"{','.join(tokens).replace(':', '_')[:40]}:{digest}",  # one ":" (xlink:href, css:url)
         excerpt=_excerpt(text),
     )

@@ -10,7 +10,11 @@ SQL injection: the login username and the plan search box (/search?q=) are inspe
 Suspicious input is logged to sql_injection_events (IP, endpoint, field, reason, severity, user agent, excerpt and
 fingerprint, never the password) and opens an alert on the dashboard's "SQL Injection Monitoring" page. The input is
 still only ever used as a parameter of a parameterized query, so it is never executed as SQL. Nothing is blocked
-automatically; IPs the owner blocks on either page get HTTP 403.
+automatically; IPs the owner blocks on any dashboard page get HTTP 403.
+
+XSS: the same two inputs are also inspected by src/xss_detector.py (HTML/JavaScript injection). Suspicious input is
+logged to xss_events and opens an alert on the dashboard's "XSS Monitoring" page. The site never executes or renders
+it as markup: every value is HTML-escaped before it goes into a page.
 
 Run:  python target_site.py              same Wi-Fi + any network (Cloudflare tunnel link printed in the terminal)
       python target_site.py --no-tunnel  same Wi-Fi only
@@ -32,7 +36,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-from src import sqli_detector
+from src import sqli_detector, xss_detector
 from src.config import (
     DESKTOP_ALERTS,
     SITE_CATALOG_DB,
@@ -43,6 +47,8 @@ from src.config import (
     TRUST_PROXY_HEADERS,
     WEB_BRUTE_FORCE_THRESHOLD,
     WEB_BRUTE_FORCE_WINDOW_SECONDS,
+    XSS_REPEAT_THRESHOLD,
+    XSS_REPEAT_WINDOW_SECONDS,
 )
 from src.database import SecurityDB
 from src.notifier import show_desktop_alert
@@ -159,7 +165,7 @@ PROTECTED_IPS = get_protected_ips()  # this PC's own addresses, gateways and DNS
 
 
 def is_blocked(ip: str) -> bool:
-    # Only the owner's blocks from the Website Brute Force page count, never the SOC's automatic ones
+    # Only the owner's blocks from the dashboard's website pages count, never the SOC's automatic ones
     if ip in PROTECTED_IPS:
         return False
     try:
@@ -181,26 +187,38 @@ def alert_if_brute_force(ip: str):
         show_desktop_alert("NimbusHost: brute-force alert", f"{msg}. Open the dashboard to block this IP.")
 
 
-def report_sql_injection(ip: str, endpoint: str, field: str, value: str, user_agent: str):
-    """Inspects one user-controlled value (never a password). Suspicious input is logged and alerted on the
-    dashboard; the request itself carries on through parameterized queries only, and nothing is blocked here."""
-    finding = sqli_detector.inspect(value)
+# Each injection check: detector, its suspicious event type, repeat rule, alert wording and dashboard page
+INJECTION_CHECKS = {
+    "sqli": {"detector": sqli_detector, "event": "suspicious_syntax", "found": "suspicious SQL",
+             "repeat": (SQLI_REPEAT_THRESHOLD, SQLI_REPEAT_WINDOW_SECONDS), "name": "SQL injection",
+             "page": "SQL Injection Monitoring"},
+    "xss": {"detector": xss_detector, "event": "suspicious_xss", "found": "suspicious HTML/JavaScript",
+            "repeat": (XSS_REPEAT_THRESHOLD, XSS_REPEAT_WINDOW_SECONDS), "name": "XSS", "page": "XSS Monitoring"},
+}
+
+
+def report_injection(kind: str, ip: str, endpoint: str, field: str, value: str, user_agent: str):
+    """Inspects one user-controlled value (never a password) with the `kind` detector. Suspicious input is logged
+    and alerted on the dashboard; the request itself carries on unchanged (parameterized queries, HTML-escaped
+    output), and nothing is blocked here."""
+    check = INJECTION_CHECKS[kind]
+    finding = check["detector"].inspect(value)
     if not finding:
         return None
-    db.log_sqli_event(ip, endpoint, field, "suspicious_syntax", finding.severity, finding.reason,
-                      ",".join(finding.indicators), finding.fingerprint, finding.excerpt, user_agent)
-    alert = db.raise_sqli_alert_if_due(ip, SQLI_REPEAT_THRESHOLD, SQLI_REPEAT_WINDOW_SECONDS)  # before any print
-    print(f"[SQLI   ] {ip} {endpoint} {field}: {finding.severity} - {finding.reason}")
+    db.log_injection_event(kind, ip, endpoint, field, check["event"], finding.severity, finding.reason,
+                           ",".join(finding.indicators), finding.fingerprint, finding.excerpt, user_agent)
+    alert = db.raise_injection_alert_if_due(kind, ip, *check["repeat"])  # before any print
+    print(f"[{kind.upper():7}] {ip} {endpoint} {field}: {finding.severity} - {finding.reason}")
     if alert:
         if alert["new"]:
-            msg = f"{ip} sent suspicious SQL in '{field}' on {endpoint} ({finding.severity})"
+            msg = f"{ip} sent {check['found']} in '{field}' on {endpoint} ({finding.severity})"
         else:
-            msg = f"{ip} made {alert['events']} SQL injection attempts (repeated, {alert['max_severity']})"
+            msg = f"{ip} made {alert['events']} {check['name']} attempts (repeated, {alert['max_severity']})"
         if ip in PROTECTED_IPS:
             msg += " [this PC's own address: it can't be blocked, test from another device]"
-        print(f"[ALERT  ] {msg} - block or dismiss it on the dashboard's SQL Injection Monitoring page")
+        print(f"[ALERT  ] {msg} - block or dismiss it on the dashboard's {check['page']} page")
         if DESKTOP_ALERTS:
-            show_desktop_alert("NimbusHost: SQL injection alert", f"{msg}. Open the dashboard to review this IP.")
+            show_desktop_alert(f"NimbusHost: {check['name']} alert", f"{msg}. Open the dashboard to review this IP.")
     return finding
 
 
@@ -257,18 +275,21 @@ class LoginHandler(BaseHTTPRequestHandler):
             print(f"[WARN] could not record attempt from {ip}: {exc}")
         print(f"[{outcome.upper():7}] {ip} user={username!r}")
 
-    def _inspect_sql(self, ip: str, endpoint: str, field: str, value: str):
-        try:
-            return report_sql_injection(ip, endpoint, field, value, self.headers.get("User-Agent", ""))
-        except Exception as exc:  # a detection failure must not break the page
-            print(f"[WARN] SQL injection check failed for {ip}: {exc}")
-            return None
+    def _inspect(self, ip: str, endpoint: str, field: str, value: str):
+        """Runs every injection check on one value. Returns the SQL injection finding (for database errors)."""
+        findings = {}
+        for kind, check in INJECTION_CHECKS.items():
+            try:
+                findings[kind] = report_injection(kind, ip, endpoint, field, value, self.headers.get("User-Agent", ""))
+            except Exception as exc:  # a detection failure must not break the page
+                print(f"[WARN] {check['name']} check failed for {ip}: {exc}")
+        return findings.get("sqli")
 
     def _search(self, ip: str, query: str):
         term = parse_qs(query).get("q", [""])[0].strip()[:MAX_SEARCH_CHARS]
         rows, msg = [], ""
         if term:
-            finding = self._inspect_sql(ip, "/search", "q", term)
+            finding = self._inspect(ip, "/search", "q", term)
             try:
                 rows = search_plans(term)
             except sqlite3.Error as exc:
@@ -319,7 +340,7 @@ class LoginHandler(BaseHTTPRequestHandler):
         user = data.get("username", [""])[0].strip()  # phone keyboards append a space after autocomplete
         pwd = data.get("password", [""])[0]  # never inspected, logged or stored
         if user:
-            self._inspect_sql(ip, "/login", "username", user)
+            self._inspect(ip, "/login", "username", user)
 
         ok = hmac.compare_digest(user.encode(), SITE_USER.encode()) and hmac.compare_digest(pwd.encode(), SITE_PASSWORD.encode())
         self._record(ip, user, "success" if ok else "failed")
@@ -392,6 +413,7 @@ if __name__ == "__main__":
     print(f"  Plan search:        http://localhost:{TARGET_SITE_PORT}/search")
     print(f"Alert after {WEB_BRUTE_FORCE_THRESHOLD} wrong passwords from one IP within {WEB_BRUTE_FORCE_WINDOW_SECONDS}s; IPs you block on the dashboard get HTTP 403.")
     print("SQL injection checks on the login username and plan search: alerts on the dashboard's SQL Injection Monitoring page.")
+    print("XSS checks on the same inputs (always shown HTML-escaped): alerts on the dashboard's XSS Monitoring page.")
     if "--no-tunnel" not in sys.argv:
         print("  Any network:        opening Cloudflare tunnel, the link appears below in a few seconds...", flush=True)
         threading.Thread(target=keep_public_tunnel, daemon=True).start()

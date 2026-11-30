@@ -31,6 +31,9 @@ WEB_BRUTE_FORCE_WINDOW_SECONDS = int(os.getenv("WEB_BRUTE_FORCE_WINDOW_SECONDS",
 # "repeated attempts". The owner blocks from the dashboard, never automatically.
 SQLI_REPEAT_THRESHOLD = int(os.getenv("SQLI_REPEAT_THRESHOLD", "3"))
 SQLI_REPEAT_WINDOW_SECONDS = int(os.getenv("SQLI_REPEAT_WINDOW_SECONDS", "300"))
+# XSS: same rule as SQL injection, for HTML/JavaScript injection attempts in the same website inputs
+XSS_REPEAT_THRESHOLD = int(os.getenv("XSS_REPEAT_THRESHOLD", "3"))
+XSS_REPEAT_WINDOW_SECONDS = int(os.getenv("XSS_REPEAT_WINDOW_SECONDS", "300"))
 # The NimbusHost website's own plan catalog (searched read-only with parameterized queries), separate from the SOC DB
 SITE_CATALOG_DB = DATA_DIR / "nimbushost_site.db"
 # Desktop pop-up when the daemon detects a brute-force attack (one per IP per cooldown)
