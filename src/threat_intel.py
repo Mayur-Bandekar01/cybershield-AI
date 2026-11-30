@@ -9,7 +9,8 @@ import requests
 from src.config import ABUSEIPDB_API_KEY, MITRE_MAP
 from src.database import SecurityDB
 
-# gethostbyaddr ignores socket timeouts, so PTR lookups run in a pool and we stop waiting after 1.5s
+# gethostbyaddr ignores socket timeouts, so PTR lookups run in a pool. Real PTR answers take <0.2s, missing records
+# ~4.6s on Windows, so the first wait is short; a late answer is picked up by the next flow from that IP
 _PTR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ptr")
 FAILED_LOOKUP_RETRY_SECONDS = 300
 
@@ -38,14 +39,14 @@ class ThreatIntelClient:
     def resolve_ptr(self, ip: str) -> str:
         """Reverse DNS (PTR) for deep investigation, looked up once per IP.
 
-        Most IPs have no PTR record, so retrying cost 1.5s on every flow from them. Later flows reuse the answer
+        Most IPs have no PTR record, so retrying cost a wait on every flow from them. Later flows reuse the answer
         (or the failure) without waiting, and pick up a slow answer once it arrives.
         """
         lookup = self._ptr_lookups.get(ip)
         wait = 0.0
         if lookup is None:
             lookup = self._ptr_lookups[ip] = _PTR_POOL.submit(socket.gethostbyaddr, ip)
-            wait = 1.5
+            wait = 0.5
         try:
             return lookup.result(timeout=wait)[0]
         except Exception:  # still running, no PTR record, or lookup error
