@@ -17,11 +17,15 @@ from src.config import (
     LLM_MODEL,
     MITRE_MAP,
     NUMERIC_COLS,
+    SQLI_REPEAT_THRESHOLD,
+    SQLI_REPEAT_WINDOW_SECONDS,
     TEST_CSV,
     WEB_BRUTE_FORCE_THRESHOLD,
     WEB_BRUTE_FORCE_WINDOW_SECONDS,
 )
+from src import sqli_lab
 from src.database import SecurityDB
+from src.sqli_detector import EVENT_TYPES
 from src.ml_engine import CyberShieldML
 from src.report_generator import generate_markdown_report, generate_pdf_report
 from src.response_engine import IncidentResponseEngine
@@ -79,6 +83,7 @@ def website_console():
     open_alerts = db.get_web_alerts(["open"])
     blocked = db.get_web_alerts(["blocked"])
     blocked_set = {b["ip"] for b in blocked}
+    sqli_blocked = {b["ip"] for b in db.get_sqli_alerts(["blocked"])}  # the site refuses these too
     protected = responder.protected_ips
 
     per_ip = pd.DataFrame(db.get_login_stats_by_ip(), columns=[
@@ -93,14 +98,13 @@ def website_console():
     m5.metric("Blocked IPs", len(blocked))
 
     st.subheader(f"Alerts needing your action ({len(open_alerts)})")
-    if not open_alerts:
-        st.success(f"No open alerts. One appears here after {WEB_BRUTE_FORCE_THRESHOLD} wrong passwords from the same IP.")
     for a in open_alerts:
         with st.container(border=True):
             info, c_block, c_dismiss = st.columns([6, 1, 1])
             # st.text, not markdown: usernames and user agents are typed by the attacker
             info.text(
-                f"IP {a['ip']}  |  {a['failures']} wrong passwords so far (still allowed to try)  |  "
+                f"IP {a['ip']}  |  {a['failures']} wrong passwords so far "
+                f"({'blocked on the SQL Injection page' if a['ip'] in sqli_blocked else 'still allowed to try'})  |  "
                 f"alert at {_local(a['raised_at'])}, last try {_local(a['updated_at'])}\n"
                 f"Usernames tried: {a['usernames'] or '-'}\nDevice: {_device(a['user_agent'])}  ({(a['user_agent'] or '-')[:90]})"
             )
@@ -127,16 +131,24 @@ def website_console():
         st.info("No login attempts yet. Open the website and try signing in.")
         return
 
-    st.subheader("Visitors by IP")
+    head, c_clear = st.columns([5, 1])
+    head.subheader("Visitors by IP")
+    with c_clear.popover("Clear visitor history", width="stretch"):
+        st.write(f"Delete all {int(per_ip['attempts'].sum() + per_ip['refused_403'].sum())} login records from "
+                 f"{len(per_ip)} IPs and their old alerts? Blocked IPs stay blocked. This can't be undone.")
+        if st.button("Yes, clear history", key="web_clear_history", type="primary"):
+            db.clear_web_history()
+            st.rerun()
     open_ips = {a["ip"] for a in open_alerts}
     per_ip["usernames_tried"] = per_ip["usernames_tried"].fillna("").str.replace(",", ", ").str.slice(0, 120)
     per_ip["device"] = per_ip.pop("user_agent").map(_device)
-    per_ip["status"] = per_ip["ip"].map(lambda ip: "BLOCKED" if ip in blocked_set else "ALERT" if ip in open_ips else "ok")
+    per_ip["status"] = per_ip["ip"].map(lambda ip: "BLOCKED" if ip in blocked_set else "BLOCKED (SQL injection)"
+                                        if ip in sqli_blocked else "ALERT" if ip in open_ips else "ok")
     per_ip["first_seen"] = per_ip["first_seen"].map(_local)
     per_ip["last_seen"] = per_ip["last_seen"].map(_local)
     st.dataframe(per_ip, width="stretch", hide_index=True)
 
-    candidates = [ip for ip in per_ip["ip"] if ip not in blocked_set and ip not in protected]
+    candidates = [ip for ip in per_ip["ip"] if ip not in blocked_set | sqli_blocked and ip not in protected]
     if candidates:
         c_ip, c_btn = st.columns([4, 1])
         sel = c_ip.selectbox("Block any IP manually", candidates, key="web_manual_ip")
@@ -153,9 +165,186 @@ def website_console():
     st.dataframe(latest[["time", "ip", "username", "result", "device", "user_agent"]], width="stretch", hide_index=True)
 
 
+def _sqli_status(ip, sqli_blocked, web_blocked, open_ips):
+    if ip in sqli_blocked:
+        return "BLOCKED (SQL injection)"
+    if ip in web_blocked:
+        return "BLOCKED (brute force)"
+    return "ALERT" if ip in open_ips else "not blocked"
+
+
+@st.fragment(run_every=3)
+def sqli_monitor():
+    """Live SQL injection events from target_site.py (source='live'), and the owner's block decision."""
+    open_alerts = db.get_sqli_alerts(["open"])
+    blocked = db.get_sqli_alerts(["blocked"])
+    all_alerts = db.get_sqli_alerts(["open", "dismissed", "blocked", "unblocked"])
+    sqli_blocked = {b["ip"] for b in blocked}
+    web_blocked = {b["ip"] for b in db.get_web_alerts(["blocked"])}
+    protected = responder.protected_ips
+
+    per_ip = pd.DataFrame(db.get_sqli_stats_by_ip(), columns=[
+        "ip", "suspicious_inputs", "db_errors", "repeated", "endpoints", "user_agent", "first_seen", "last_seen",
+        "max_severity",
+    ])
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("SQL Injection Alerts (total)", sum(1 for a in all_alerts if a["endpoints"]))  # not manual blocks
+    m2.metric("Unique Source IPs", len(per_ip))
+    m3.metric("Suspicious Inputs", int(per_ip["suspicious_inputs"].sum()))
+    m4.metric("Open Alerts", len(open_alerts))
+    m5.metric("Blocked IPs", len(blocked))
+
+    st.subheader(f"Alerts needing your action ({len(open_alerts)})")
+    for a in open_alerts:
+        with st.container(border=True):
+            info, c_block, c_dismiss = st.columns([6, 1, 1])
+            # st.text, not markdown: reasons, endpoints and user agents come from attacker-controlled requests
+            info.text(
+                f"IP {a['ip']}  |  {a['events']} suspicious input(s)  |  severity {a['max_severity']}"
+                f"{'  |  REPEATED ATTEMPTS' if a['repeated'] else ''}  |  "
+                f"{'blocked on the Website Brute Force page' if a['ip'] in web_blocked else 'still allowed to visit'}\n"
+                f"First at {_local(a['raised_at'])}, last at {_local(a['updated_at'])}  |  endpoints: {a['endpoints'] or '-'}\n"
+                f"Last reason: {a['last_reason']}\nDevice: {_device(a['user_agent'])}  ({(a['user_agent'] or '-')[:90]})"
+            )
+            is_protected = a["ip"] in protected
+            if c_block.button("Block IP", key=f"sqli_block_{a['id']}", type="primary", disabled=is_protected,
+                              help="This PC's own address can't be blocked" if is_protected else None):
+                db.sqli_block_ip(a["ip"])
+                st.rerun()
+            if c_dismiss.button("Dismiss", key=f"sqli_dismiss_{a['id']}"):
+                db.set_sqli_alert_status(a["ip"], "open", "dismissed")
+                st.rerun()
+
+    st.subheader(f"Blocked IPs ({len(blocked)})")
+    if not blocked:
+        st.caption("No IPs blocked from this page.")
+    for b in blocked:
+        info, c_unblock = st.columns([7, 1])
+        also = "  |  also blocked on the Website Brute Force page" if b["ip"] in web_blocked else ""
+        info.text(f"{b['ip']}  |  blocked at {_local(b['updated_at'])}  |  severity {b['max_severity']}{also}")
+        if c_unblock.button("Unblock", key=f"sqli_unblock_{b['id']}"):
+            db.set_sqli_alert_status(b["ip"], "blocked", "unblocked")
+            st.rerun()
+
+    if per_ip.empty:
+        st.info("No SQL injection attempts yet. Open the website's login or plan search page to test.")
+        return
+
+    head, c_clear = st.columns([5, 1])
+    head.subheader("Source IPs")
+    with c_clear.popover("Clear SQLi history", width="stretch"):
+        st.write(f"Delete all live SQL injection events from {len(per_ip)} IPs and their old alerts? "
+                 "Blocked IPs stay blocked. Lab events are kept. This can't be undone.")
+        if st.button("Yes, clear history", key="sqli_clear_history", type="primary"):
+            db.clear_sqli_history("live")
+            st.rerun()
+    open_ips = {a["ip"] for a in open_alerts}
+    per_ip["repeated"] = per_ip["repeated"].map({1: "yes", 0: "no"})
+    per_ip["device"] = per_ip.pop("user_agent").map(_device)
+    per_ip["block_status"] = per_ip["ip"].map(lambda ip: _sqli_status(ip, sqli_blocked, web_blocked, open_ips))
+    per_ip["first_seen"] = per_ip["first_seen"].map(_local)
+    per_ip["last_seen"] = per_ip["last_seen"].map(_local)
+    st.dataframe(per_ip, width="stretch", hide_index=True)
+
+    candidates = [ip for ip in per_ip["ip"] if ip not in sqli_blocked and ip not in protected]
+    if candidates:
+        c_ip, c_btn = st.columns([4, 1])
+        sel = c_ip.selectbox("Block any IP manually", candidates, key="sqli_manual_ip")
+        if c_btn.button("Block selected IP", key="sqli_manual_block", width="stretch"):
+            row = per_ip.loc[per_ip["ip"] == sel].iloc[0]
+            db.sqli_block_ip(sel, int(row["suspicious_inputs"]), "Blocked manually from the SQL Injection page",
+                             severity=row["max_severity"])
+            st.rerun()
+
+    st.subheader("Recent suspicious events")
+    events = pd.DataFrame(db.get_sqli_events("live", limit=200))
+    events["time"] = events["ts"].map(_local)
+    events["event"] = events["event_type"].map(EVENT_TYPES)
+    events["block_status"] = events["ip"].map(lambda ip: _sqli_status(ip, sqli_blocked, web_blocked, open_ips))
+    events["device"] = events["user_agent"].map(_device)
+    st.dataframe(
+        events[["time", "ip", "endpoint", "field", "event", "severity", "reason", "excerpt", "fingerprint",
+                "block_status", "device"]],
+        width="stretch", hide_index=True,
+    )
+    st.caption("Times are local; the database stores UTC. Excerpts are trimmed, printable-only copies of the input; "
+               "passwords are never inspected or stored.")
+
+
+@st.fragment
+def sqli_lab_panel():
+    """Educational lab: harmless test inputs against deliberately vulnerable demo code in a throwaway sandbox."""
+    st.warning(
+        "Educational lab, isolated from the website. Each run uses a new in-memory SQLite database with dummy data "
+        "(read-only, restricted functions, 1 s time limit). Lab events are labelled `lab`, come from `lab-sandbox`, "
+        "and never raise alerts or block anyone."
+    )
+    c_sc, c_pre = st.columns(2)
+    scenario = c_sc.selectbox("Scenario", list(sqli_lab.SCENARIOS), key="lab_scenario",
+                              format_func=lambda s: sqli_lab.SCENARIOS[s]["title"])
+    presets = sqli_lab.preset_inputs(scenario) + [("Custom input", "")]
+    idx = c_pre.selectbox("Test input", range(len(presets)), format_func=lambda i: presets[i][0],
+                          key=f"lab_preset_{scenario}")
+    value = st.text_input("Input sent to both implementations", value=presets[idx][1],
+                          max_chars=sqli_lab.MAX_INPUT_CHARS, key=f"lab_value_{scenario}_{idx}")
+    if st.button("Run in sandbox", type="primary", key="lab_run"):
+        st.session_state.lab_result = sqli_lab.run_lab(scenario, value, db)
+
+    r = st.session_state.get("lab_result")
+    if r is not None:
+        show = {"confirmed_vulnerability": st.error, "db_error": st.warning, "suspicious_syntax": st.warning}
+        show.get(r.event_type, st.success)(r.verdict)
+        if r.detection:
+            st.caption(f"Detector: {r.detection.severity} | {', '.join(r.detection.indicators)} | "
+                       f"fingerprint {r.detection.fingerprint}")
+        left, right = st.columns(2)
+        for col, title, sql, res in (
+            (left, "Vulnerable: input pasted into the SQL text", r.vulnerable_sql, r.vulnerable),
+            (right, "Secure: parameterized query", f"{r.secure_sql}\n-- params: {r.secure_params!r}", r.secure),
+        ):
+            with col:
+                st.markdown(f"**{title}**")
+                st.code(sql, language="sql")
+                if not r.executed:
+                    st.caption("Not run.")
+                elif res["error"]:
+                    st.text(f"Error: {res['error']}")
+                else:
+                    st.caption(f"{len(res['rows'])} row(s)")
+                    st.dataframe(pd.DataFrame(res["rows"], columns=res["columns"]).astype(str),
+                                 width="stretch", hide_index=True)
+
+    lab_events = pd.DataFrame(db.get_sqli_events("lab", limit=50))
+    if not lab_events.empty:
+        head, c_clear = st.columns([5, 1])
+        head.subheader("Lab events (educational, not real visitors)")
+        if c_clear.button("Clear lab events", key="lab_clear", width="stretch"):
+            db.clear_sqli_history("lab")
+            st.rerun()
+        lab_events["time"] = lab_events["ts"].map(_local)
+        lab_events["event"] = lab_events["event_type"].map(EVENT_TYPES)
+        st.dataframe(lab_events[["time", "source", "endpoint", "event", "severity", "excerpt", "reason"]],
+                     width="stretch", hide_index=True)
+
+
+def sqli_page():
+    st.title("SQL Injection Monitoring")
+    st.caption(
+        "NimbusHost login username and plan search (`python target_site.py`). An alert opens on an IP's first "
+        f"suspicious input; {SQLI_REPEAT_THRESHOLD} within {SQLI_REPEAT_WINDOW_SECONDS // 60} min are also logged as "
+        "repeated attempts. The site keeps answering normally (parameterized queries, nothing is executed) until you "
+        "click Block; blocked IPs get HTTP 403 on every page."
+    )
+    tab_live, tab_lab = st.tabs(["Live monitoring (real visitors)", "Educational lab (isolated)"])
+    with tab_live:
+        sqli_monitor()
+    with tab_lab:
+        sqli_lab_panel()
+
+
 @st.fragment(run_every=3)
 def web_alert_notifier():
-    """Website brute-force notification shown on every page (toast once per alert, banner while any is open)."""
+    """Website notifications shown on every page (toast once per alert, banner while any is open)."""
     open_alerts = db.get_web_alerts(["open"])
     seen = st.session_state.setdefault("seen_web_alerts", set())
     for a in open_alerts:
@@ -165,25 +354,37 @@ def web_alert_notifier():
     if open_alerts:
         st.error(f"{len(open_alerts)} website brute-force alert(s): block or dismiss them on the Website Brute Force page")
 
+    sqli_open = db.get_sqli_alerts(["open"])
+    seen_sqli = st.session_state.setdefault("seen_sqli_alerts", set())
+    for a in sqli_open:
+        if (a["id"], a["repeated"]) not in seen_sqli:  # toast again when the alert becomes "repeated"
+            seen_sqli.add((a["id"], a["repeated"]))
+            what = "repeated SQL injection attempts" if a["repeated"] else "suspicious SQL input"
+            st.toast(f"SQL injection alert: {what} from {a['ip']} ({a['max_severity']})", icon="💉")
+    if sqli_open:
+        st.error(f"{len(sqli_open)} SQL injection alert(s): block or dismiss them on the SQL Injection Monitoring page")
+
 
 def _soc_page():
     """The SOC console is the rest of this script, below the navigation."""
 
 
-# Separate pages in a top bar, each with its own URL (/ and /website-brute-force)
+# Separate pages in a top bar, each with its own URL (/, /website-brute-force and /sql-injection)
 website_page = st.Page(website_console, title="Website Brute Force", icon="🔐", url_path="website-brute-force")
+sqli_page_ref = st.Page(sqli_page, title="SQL Injection Monitoring", icon="💉", url_path="sql-injection")
 page = st.navigation(
-    [st.Page(_soc_page, title="SOC Console", icon="🛡️", url_path="soc", default=True), website_page],
+    [st.Page(_soc_page, title="SOC Console", icon="🛡️", url_path="soc", default=True), website_page, sqli_page_ref],
     position="top",
 )
 web_alert_notifier()
 page.run()
-if page.url_path == "website-brute-force":
+if page.url_path in ("website-brute-force", "sql-injection"):
     st.stop()
 
 # --- Sidebar ---
 st.sidebar.title("CyberShield AI SOC")
 st.sidebar.page_link(website_page, label="Check Website Brute Force", icon="🔐")
+st.sidebar.page_link(sqli_page_ref, label="Check SQL Injection", icon="💉")
 live_refresh = st.sidebar.toggle("Auto-Stream Live Updates (3s)", value=True)
 st.sidebar.caption(
     f"Firewall: {'REAL ENFORCEMENT' if ENFORCE_REAL_FIREWALL else 'RECOMMENDED'} (TTL {BLOCK_TTL_MINUTES}m)"
@@ -287,6 +488,9 @@ with st.container(border=True):
     st.markdown("**Website Brute Force check** — see every login attempt on the NimbusHost site by IP, "
                 "get alerts on repeated wrong passwords, and block or unblock IPs.")
     st.page_link(website_page, label="Open Website Brute Force page", icon="🔐")
+    st.markdown("**SQL Injection Monitoring** — suspicious SQL in the website's login and search inputs, by IP, "
+                "with owner-controlled blocking and an isolated educational lab.")
+    st.page_link(sqli_page_ref, label="Open SQL Injection Monitoring page", icon="💉")
 
 
 @st.fragment(run_every=(3 if live_refresh else None))

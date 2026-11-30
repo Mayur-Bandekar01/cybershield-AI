@@ -27,6 +27,12 @@ TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "true").lower() == "true"
 # Website alert: this many wrong passwords from one IP within the window. The owner blocks from the dashboard.
 WEB_BRUTE_FORCE_THRESHOLD = int(os.getenv("WEB_BRUTE_FORCE_THRESHOLD", "3"))
 WEB_BRUTE_FORCE_WINDOW_SECONDS = int(os.getenv("WEB_BRUTE_FORCE_WINDOW_SECONDS", "300"))
+# SQL injection: an alert opens on an IP's first suspicious input; this many within the window is also logged as
+# "repeated attempts". The owner blocks from the dashboard, never automatically.
+SQLI_REPEAT_THRESHOLD = int(os.getenv("SQLI_REPEAT_THRESHOLD", "3"))
+SQLI_REPEAT_WINDOW_SECONDS = int(os.getenv("SQLI_REPEAT_WINDOW_SECONDS", "300"))
+# The NimbusHost website's own plan catalog (searched read-only with parameterized queries), separate from the SOC DB
+SITE_CATALOG_DB = DATA_DIR / "nimbushost_site.db"
 # Desktop pop-up when the daemon detects a brute-force attack (one per IP per cooldown)
 DESKTOP_ALERTS = os.getenv("DESKTOP_ALERTS", "true").lower() == "true"
 ALERT_COOLDOWN_SECONDS = int(os.getenv("ALERT_COOLDOWN_SECONDS", "120"))
