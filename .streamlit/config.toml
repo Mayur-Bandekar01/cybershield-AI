@@ -1,3 +1,27 @@
 # The dashboard can run real OS firewall commands and has no login: keep it local-only.
 [server]
 address = "127.0.0.1"
+
+# Dark SOC theme (the Security Overview design). Fonts load from Google Fonts; without internet the dashboard
+# falls back to the default sans-serif.
+[theme]
+base = "dark"
+primaryColor = "#89CEFF"
+backgroundColor = "#0F1418"
+secondaryBackgroundColor = "#1B2024"
+textColor = "#DEE3E9"
+borderColor = "#3E4850"
+linkColor = "#89CEFF"
+redColor = "#FFB4AB"
+redBackgroundColor = "#93000A"
+redTextColor = "#FFDAD6"
+orangeColor = "#FFB86E"
+blueColor = "#89CEFF"
+greenColor = "#86EFAC"
+greenBackgroundColor = "#052E16"
+dataframeHeaderBackgroundColor = "#252B2F"
+baseRadius = "8px"
+showWidgetBorder = true
+font = "PT Sans:https://fonts.googleapis.com/css2?family=PT+Sans:wght@400;700&display=swap, sans-serif"
+headingFont = "Red Hat Display:https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@600;700&display=swap, sans-serif"
+codeFont = "Source Code Pro:https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@500&display=swap, monospace"
