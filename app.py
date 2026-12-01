@@ -173,87 +173,37 @@ def _action_label(action):
     return f"{ACTION_EMOJI.get(action.value, '📋')} {action.value.replace('_', ' ').title()}"
 
 
-# Baseline mitigations per attack kind, added to every incident report after the analysis' own recommendations
-REPORT_MITIGATIONS = {
-    "brute_force": ["Rate-limit and temporarily lock accounts after repeated failed logins",
-                    "Enable multi-factor authentication for the admin account and enforce strong passwords",
-                    "Review any successful logins from this IP and reset that account's password if unexpected"],
-    "sqli": ["Keep every database call parameterized; never build SQL from request input",
-             "Run the website's database account with least privilege (no schema changes, no admin rights)",
-             "Validate input length and type at the server, and review the logged requests for this IP"],
-    "xss": ["Keep contextual output encoding on every page that shows user input",
-            "Add a Content-Security-Policy that blocks inline scripts, and mark session cookies HttpOnly",
-            "Allow only http(s) URLs in links built from user input"],
-}
-REPORT_TITLES = {"brute_force": "Website Brute Force", "sqli": "SQL Injection", "xss": "Cross-Site Scripting (XSS)"}
-
-
-def incident_report_md(kind: str, ip: str, analysis: dict, ai_decision) -> str:
-    """Markdown incident report for one analysed IP: risk, threat intelligence, the explainable AI's decision and the
-    mitigation recommendations. Only analysis results, never request bodies or passwords."""
-    risk, d = analysis.get("risk_assessment", {}), ai_decision.ai_decision
-    corr = analysis.get("patterns", {}).get("cross_module_correlation", {})
-    factors = "\n".join(f"| {f.name} | {f.value} | {f.weight:.0%} | {f.impact} | {f.explanation} |" for f in d.factors)
-    recs = list(analysis.get("recommendations", [])) + REPORT_MITIGATIONS[kind]
-    return (
-        f"# CyberShield AI - {REPORT_TITLES[kind]} Incident Report\n\n"
-        f"- **Source IP:** `{ip}`\n"
-        f"- **Generated (UTC):** {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}\n"
-        f"- **Severity:** **{risk.get('risk_level', 'Unknown')}** (composite risk score {risk.get('composite_score', 0)}/100)\n"
-        f"- **Website block status:** {'Blocked' if db.is_web_blocked(ip) else 'Not blocked (blocking stays the owner\'s decision)'}\n\n"
-        f"## 1. Threat Intelligence\n"
-        f"| Field | Value |\n| :--- | :--- |\n"
-        f"| Country | {analysis.get('country', 'Unknown')} |\n"
-        f"| ISP | {analysis.get('isp', 'Unknown')} |\n"
-        f"| AbuseIPDB score | {risk.get('abuseipdb_score', 0)}/100 ({analysis.get('total_reports', 0)} reports) |\n"
-        f"| Attack types seen | {', '.join(corr.get('attack_types', [])) or 'None'} |\n"
-        f"| Multi-vector | {'Yes' if corr.get('is_multi_vector') else 'No'} |\n\n"
-        f"## 2. Explainable AI Analysis\n"
-        f"- **Recommended action:** {ai_decision.action_type.value.replace('_', ' ').title()} "
-        f"(confidence {d.confidence:.0%})\n"
-        f"- **Primary reason:** {d.primary_reason}\n"
-        f"- **Expected impact:** {d.expected_impact}\n\n"
-        f"| Factor | Value | Weight | Impact | Explanation |\n| :--- | :--- | :--- | :--- | :--- |\n{factors}\n\n"
-        f"## 3. Response Steps\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(d.execution_steps, 1)) + "\n\n"
-        f"## 4. Mitigation Recommendations\n" + "\n".join(f"{i}. {r}" for i, r in enumerate(recs, 1)) + "\n\n"
-        "_Detection is heuristic: a flagged request does not prove an attack succeeded._\n"
-    )
-
-
 def ai_analysis_section(kind: str, ips: list):
-    """Threat intelligence (AbuseIPDB/GeoIP and the IP's activity across all three detectors) and the explainable AI's
-    recommended response for one IP. It only recommends: blocking stays the owner's click."""
-    from src.auto_response import ActionType, AutomatedResponseEngine, AutomationLevel
-    from src.explainable_ai import ExplainableAI
-    from src.threat_intel_analyzer import ThreatIntelAnalyzer
+    """Seven agents (src/web_agents.py) investigate one IP: logs, threat intelligence, attack patterns, risk, a lead
+    investigator's review, the explainable AI's recommended response and the incident report. They only recommend:
+    blocking stays the owner's click."""
+    from src.auto_response import ActionType
+    from src.web_agents import WebIncidentOrchestrator
 
-    if "threat_analyzer" not in st.session_state:
-        st.session_state.threat_analyzer = ThreatIntelAnalyzer(db)
-    if "ai_engine" not in st.session_state:
-        st.session_state.ai_engine = ExplainableAI()
-    if "auto_responder" not in st.session_state:  # SEMI_AUTOMATIC never executes an action itself
-        st.session_state.auto_responder = AutomatedResponseEngine(
-            db, st.session_state.ai_engine, automation_level=AutomationLevel.SEMI_AUTOMATIC)
+    if "web_agents" not in st.session_state:
+        st.session_state.web_agents = WebIncidentOrchestrator(db, responder.protected_ips)
 
     st.markdown("---")
     st.markdown("## 🛡️ Threat Intelligence & AI Analysis")
     with st.expander("🔬 Analyze Specific IP", expanded=False):
         analyze_ip = st.selectbox("Select IP to analyze", ips, key=f"{kind}_analyze_ip_select")
-        if st.button("🚀 Run Threat Intelligence & AI Analysis", key=f"{kind}_run_ti_analysis", type="primary"):
-            with st.spinner(f"Analyzing {analyze_ip} with AI..."):
-                analysis = st.session_state.threat_analyzer.analyze_ip(analyze_ip, include_patterns=True)
-                decision = st.session_state.auto_responder.process_incident(
-                    ip=analyze_ip, threat_analysis=analysis,
-                    alert_data={"type": kind, "is_blocked": db.is_web_blocked(analyze_ip),
-                                "severity": analysis.get("risk_assessment", {}).get("risk_level", "UNKNOWN")})
+        if st.button("🚀 Run Multi-Agent Threat Analysis", key=f"{kind}_run_ti_analysis", type="primary"):
+            with st.spinner(f"Seven agents are investigating {analyze_ip}..."):
+                incident = st.session_state.web_agents.investigate(analyze_ip, kind)
             # kept so the 3 s page refresh shows the result without analysing (and logging an action) again
-            st.session_state[f"{kind}_analysis_result"] = {"ip": analyze_ip, "analysis": analysis, "decision": decision}
+            st.session_state[f"{kind}_analysis_result"] = {"ip": analyze_ip, "incident": incident}
 
         result = st.session_state.get(f"{kind}_analysis_result")
-        if not result or "decision" not in result:
+        if not result or "incident" not in result:
             return
-        analyze_ip, analysis, ai_decision = result["ip"], result["analysis"], result["decision"]
+        incident = result["incident"]
+        analyze_ip, analysis, ai_decision = incident.ip, incident.analysis, incident.decision
         st.markdown(f"### 📊 Analysis Results for {analyze_ip}")
+
+        st.markdown("#### 🤝 Multi-Agent Investigation")
+        for step in incident.trace:
+            st.markdown(f"**{step['agent']}**")
+            st.caption(step["finding"])
 
         st.markdown("#### 🎯 Risk Assessment")
         risk = analysis["risk_assessment"]
@@ -323,7 +273,7 @@ def ai_analysis_section(kind: str, ips: list):
             st.markdown("*Follow these steps to execute the recommended action:*")
             for step in d.execution_steps:
                 st.markdown(f"- {step}")
-        st.download_button("Download incident report", incident_report_md(kind, analyze_ip, analysis, ai_decision),
+        st.download_button("Download incident report", incident.report,
                            file_name=f"{kind}_incident_{analyze_ip.replace(':', '-')}.md", mime="text/markdown",
                            key=f"{kind}_report_{analyze_ip}", icon=":material/download:")
 

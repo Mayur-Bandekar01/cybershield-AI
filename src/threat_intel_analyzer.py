@@ -21,6 +21,9 @@ from src.database import SecurityDB
 from src.threat_intel import ThreatIntelClient
 
 
+SEVERITY_RANK = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
+
+
 class ThreatIntelAnalyzer:
     """Advanced threat intelligence analysis for monitoring dashboard IPs"""
     
@@ -193,7 +196,7 @@ class ThreatIntelAnalyzer:
             "unique_fields": stats[2],
             "first_seen": stats[3],
             "last_seen": stats[4],
-            "max_severity": stats[5],
+            "max_severity": max((s[0] for s in severity_dist), key=lambda s: SEVERITY_RANK.get(s, -1), default=stats[5]),
             "severity_distribution": {s[0]: s[1] for s in severity_dist},
             "top_indicators": [{"indicator": i[0], "count": i[1]} for i in indicators],
             "targeted_endpoints": [{"endpoint": e[0], "count": e[1]} for e in endpoints],

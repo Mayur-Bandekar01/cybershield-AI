@@ -164,7 +164,9 @@ class ExplainableAI:
         risk_assessment = threat_analysis.get("risk_assessment", {})
         external_intel = threat_analysis.get("external_intelligence", {})
         patterns = threat_analysis.get("patterns", {})
-        temporal = threat_analysis.get("temporal_analysis", {})
+        temporal = threat_analysis.get("temporal_analysis") or patterns.get("temporal_analysis", {})
+        is_burst = temporal.get("pattern_type") == "burst" or bool(temporal.get("is_automated")) or \
+            temporal.get("burst_attacks", 0) >= 3
         
         # AbuseIPDB data
         abuseipdb = external_intel.get("abuseipdb", {})
@@ -180,15 +182,15 @@ class ExplainableAI:
             "risk_level": risk_assessment.get("risk_level", "unknown"),
             
             # External intelligence
-            "abuseipdb_confidence": abuseipdb.get("abuseConfidenceScore", 0),
-            "abuseipdb_reports": abuseipdb.get("totalReports", 0),
+            "abuseipdb_confidence": abuseipdb.get("abuseConfidenceScore", threat_analysis.get("abuse_confidence", 0)),
+            "abuseipdb_reports": abuseipdb.get("totalReports", threat_analysis.get("total_reports", 0)),
             "abuseipdb_users": abuseipdb.get("numDistinctUsers", 0),
             "usage_type": abuseipdb.get("usageType", "Unknown"),
             "is_whitelisted": abuseipdb.get("isWhitelisted", False),
             
             # Geographic
-            "country": external_intel.get("geoip", {}).get("country", "Unknown"),
-            "isp": external_intel.get("geoip", {}).get("isp", "Unknown"),
+            "country": external_intel.get("geoip", {}).get("country", threat_analysis.get("country", "Unknown")),
+            "isp": external_intel.get("geoip", {}).get("isp", threat_analysis.get("isp", "Unknown")),
             
             # Attack patterns
             "attack_types_count": patterns.get("total_attack_types", 0),
@@ -201,8 +203,9 @@ class ExplainableAI:
             "max_severity": self._get_max_severity(patterns),
             
             # Temporal
-            "is_burst_attack": temporal.get("pattern_type", "") == "burst",
-            "is_sustained_attack": temporal.get("pattern_type", "") == "sustained",
+            "is_burst_attack": is_burst,
+            "is_sustained_attack": temporal.get("pattern_type") == "sustained" or
+                                   (not is_burst and temporal.get("total_events", 0) >= 10),
             "avg_time_between": temporal.get("avg_time_between_attacks", 999999),
             "total_events": temporal.get("total_events", 0),
             
@@ -219,7 +222,7 @@ class ExplainableAI:
         for severity in severities:
             for attack_type in ["brute_force", "sql_injection", "xss"]:
                 attack = patterns.get(attack_type, {})
-                if attack.get("max_severity") == severity:
+                if str(attack.get("max_severity", "")).upper() == severity:
                     return severity
         
         return "UNKNOWN"
